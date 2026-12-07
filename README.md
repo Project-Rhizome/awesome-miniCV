@@ -2,7 +2,7 @@
 
 # minorCV
 
-**从零手写、极致压榨 Cortex-M7 硬件红利的轻量类 OpenMV 嵌入式视觉固件框架**
+**极致压榨 Cortex-M7 硬件红利的轻量类 OpenMV 嵌入式视觉固件框架**
 
 *Zero-HAL Bare-Metal STM32H743 · Single-Pass Fused Vision Pipeline · ARMv7E-M SIMD · 480 MHz ITCM/DTCM · Embedded MicroPython · Renode CI · Desktop Studio*
 
@@ -25,7 +25,7 @@
 
 **`minorCV` 用不到 1 万行干净透明的纯 C / 汇编核心代码，从启动向量表 `Reset_Handler` 到 MicroPython REPL 与桌面端上位机，一次性打穿全栈：**
 
-- **硬核零依赖裸机底座**：手写 Cortex-M7 启动汇编、分域链接脚本、寄存器映射、I/D-Cache + MPU、DWT 周期计数与 DMA1 环形串口，**0 行 STM32Cube HAL，0 次 `malloc` 分配大图像**。
+- **硬核零依赖裸机底座**： Cortex-M7 启动汇编、分域链接脚本、寄存器映射、I/D-Cache + MPU、DWT 周期计数与 DMA1 环形串口，**0 行 STM32Cube HAL，0 次 `malloc` 分配大图像**。
 - **单遍流式融合视觉算子（Single-Pass Fused Operator）**：把 `[径向去畸变] → [DTCM 查表二值化] → [3×3 降噪 / 位并行形态学腐蚀·膨胀·开运算] → [RLE + 并查集找色块]` 融进**单遍行流式流水线**——**整帧只读 AXI SRAM 1 遍、0 写回原图**，单条 32 位 `AND/OR` 指令同时腐蚀 **4 像素 × 8 色通道 = 32 路二值平面**。
 - **把 STM32H743 每一块硅片都用出花**：
   - **ITCM (64 KB @ `0x00000000`)**：开机自动搬运全部热点 CV 算子 + MicroPython 字节码解释主循环 `mp_execute_bytecode`，实现 480 MHz 零等待双发射取指（已驻留 **29.2 KB**）；
