@@ -91,19 +91,39 @@ for b in blobs:
     img.draw_rectangle(b.x(), b.y(), b.w(), b.h(), color=0xFFFF)
     img.draw_cross(b.cx(), b.cy(), size=3, color=0xFFFF)
 
+# 融合流水线单遍算子 (去畸变 -> 降噪 -> 二值化 -> 3x3 腐蚀/膨胀/开运算 -> 找色块, 仅读 AXI 1 遍、0 写回!)
+blobs = img.fused_find_blobs(
+    [(200, 255, 0, 50, 0, 50)],
+    morph=image.MORPH_ERODE,       # MORPH_NONE / MORPH_ERODE / MORPH_DILATE / MORPH_OPEN
+    denoise=False,
+    lens_k1=0.0,                   # 可选径向去畸变系数 (如 -0.15)
+    roi=(0, 0, 80, 60),
+)
+
+# 线性回归巡线 & 3x3 中值滤波
+line = img.get_regression([(200, 255, 0, 50, 0, 50)])
+img.median()
+
 # 形态学 & Sobel 边缘
 img.binary([(200, 255, 0, 50, 0, 50)]).erode().dilate().find_edges(threshold=80)
 
 # 二进制协议帧打包 / 串口发送 (0xAA55 + CMD + LEN + Payload + CRC16)
 pkt = proto.pack_blobs(blobs, seq=csi.frame_seq(), width=img.width(), height=img.height())
 proto.send_blobs(blobs, seq=csi.frame_seq(), width=img.width(), height=img.height())
+if line:
+    proto.send_line(line, seq=csi.frame_seq(), width=img.width(), height=img.height())
 ```
 
 ---
 
-## PC 端串口协议解析工具
+## 上位机与协议调试工具
 
 ```powershell
+# 启动桌面端可视化上位机 minorCV Studio（支持真机串口 / 一键 Renode 仿真 / Demo 流 / 融合流水线脚本生成 / CSV 导出）
+python tools/minorcv_studio.py
+
+# 命令行协议解析与自测
 python tools/proto_parser.py --self-test
-python tools/proto_parser.py --port COM5 --baud 115200
+python tools/minorcv_studio.py --self-test
+python tools/proto_parser.py --port COM5 --baud 921600
 ```

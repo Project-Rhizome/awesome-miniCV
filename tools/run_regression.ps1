@@ -36,18 +36,20 @@ try {
     Invoke-Build -BuildDir "build-renode-app" -Backend "RENODE"     -SelfTests "OFF"
     Invoke-Build -BuildDir "build-hw"         -Backend "STM32H7_HW" -SelfTests "ON"
 
-    # 2. Verify host Python protocol parser
-    Write-Host "`n>>> Running host protocol parser self-test..." -ForegroundColor Cyan
+    # 2. Verify host Python protocol parser & Studio engine
+    Write-Host "`n>>> Running host protocol parser & Studio self-tests..." -ForegroundColor Cyan
     & python tools/proto_parser.py --self-test
     if ($LASTEXITCODE -ne 0) { throw "proto_parser.py self-test failed" }
+    & python tools/minorcv_studio.py --self-test
+    if ($LASTEXITCODE -ne 0) { throw "minorcv_studio.py self-test failed" }
 
-    # 3. Run Renode headless and assert all Step 0..5 PASS markers
+    # 3. Run Renode headless and assert all Step 0..6 PASS markers
     Write-Host "`n>>> Running Renode headless regression..." -ForegroundColor Cyan
     if (-not (Test-Path $RenodeExe)) {
         throw "Renode executable not found at: $RenodeExe"
     }
 
-    $output = & $RenodeExe --disable-xwt --port -1 -e "include @sim/run.resc; sleep 6; quit" 2>&1 | Out-String
+    $output = & $RenodeExe --disable-xwt --port -1 -e "include @sim/run.resc; sleep 7; quit" 2>&1 | Out-String
     Write-Host $output
 
     $requiredMarkers = @(
@@ -56,7 +58,8 @@ try {
         "[PASS] Step2 Virtual CSI Pipeline OK",
         "[PASS] Step3 imlib & Protocol OK",
         "[PASS] Step4 MicroPython Binding OK",
-        "[PASS] Step5 Extended imlib & PyProto OK"
+        "[PASS] Step5 Extended imlib & PyProto OK",
+        "[PASS] Step6 Fused Pipeline & OpenMV Features OK"
     )
 
     foreach ($marker in $requiredMarkers) {
@@ -66,7 +69,7 @@ try {
     }
 
     Write-Host "`n============================================================" -ForegroundColor Green
-    Write-Host "[ALL PASS] Builds (RENODE/APP/HW) + Host Parser + Renode Step0-5 OK" -ForegroundColor Green
+    Write-Host "[ALL PASS] Builds (RENODE/APP/HW) + Host Studio/Parser + Renode Step0-6 OK" -ForegroundColor Green
     Write-Host "============================================================" -ForegroundColor Green
 } finally {
     Pop-Location

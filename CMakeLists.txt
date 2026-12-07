@@ -181,6 +181,8 @@ add_executable(${ELF_TARGET}
     lib/imlib/stats.c
     lib/imlib/filter.c
     lib/imlib/draw.c
+    lib/imlib/features.c
+    lib/imlib/pipeline.c
     protocol/minorcv_proto.c
     ${MPY_BINDING_SOURCES}
     ${PORT_SOURCES}
@@ -226,6 +228,8 @@ set_source_files_properties(
     lib/imlib/stats.c
     lib/imlib/filter.c
     lib/imlib/draw.c
+    lib/imlib/features.c
+    lib/imlib/pipeline.c
     PROPERTIES COMPILE_OPTIONS "-O3;-funroll-loops"
 )
 

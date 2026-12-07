@@ -204,4 +204,59 @@ int imlib_draw_cross(
     uint16_t color
 );
 
+/* ----------------------------------------------------------------------------
+ * OpenMV-Style Extended Algorithms (features.c & pipeline.c)
+ * ---------------------------------------------------------------------------- */
+
+typedef struct {
+    uint16_t x1;
+    uint16_t y1;
+    uint16_t x2;
+    uint16_t y2;
+    uint16_t theta;      /* Line angle in degrees [0..179]              */
+    int16_t  rho;        /* Signed perpendicular distance from origin   */
+    uint16_t magnitude;  /* Fit confidence / linearity score [0..100]   */
+    uint32_t pixels;     /* Foreground pixels contributing to line fit  */
+} imlib_line_t;
+
+int imlib_median_3x3(
+    image_t           *img,
+    const imlib_roi_t *roi
+);
+
+int imlib_get_regression(
+    const image_t           *img,
+    const imlib_threshold_t *thresholds,
+    size_t                   num_thresholds,
+    const imlib_roi_t       *roi,
+    imlib_line_t            *out_line
+);
+
+typedef enum {
+    IMLIB_MORPH_NONE   = 0,
+    IMLIB_MORPH_ERODE  = 1,
+    IMLIB_MORPH_DILATE = 2,
+    IMLIB_MORPH_OPEN   = 3,
+} imlib_morph_op_t;
+
+typedef struct {
+    float            lens_k1;
+    uint8_t          denoise_3x3;
+    imlib_morph_op_t morph_op;
+    uint32_t         min_pixels;
+    uint32_t         min_area;
+} imlib_pipeline_cfg_t;
+
+int imlib_fused_find_blobs(
+    const image_t              *img,
+    const imlib_threshold_t    *thresholds,
+    size_t                      num_thresholds,
+    const imlib_roi_t          *roi,
+    const imlib_pipeline_cfg_t *cfg,
+    imlib_blob_t               *out_blobs,
+    size_t                      max_blobs,
+    size_t                     *out_count,
+    imlib_blob_stats_t         *out_stats
+);
+
 #endif /* MINORCV_IMLIB_H */

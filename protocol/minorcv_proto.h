@@ -33,9 +33,11 @@
 
 #define PROTO_CMD_HEARTBEAT         (0x01U)
 #define PROTO_CMD_BLOB_REPORT       (0x10U)
+#define PROTO_CMD_LINE_REPORT       (0x11U)
 
 #define PROTO_BLOB_HDR_SIZE         (9U)  /* seq(4) + img_w(2) + img_h(2) + cnt(1) */
 #define PROTO_BLOB_ENTRY_SIZE       (18U) /* x,y,w,h,cx,cy(2 each) + pixels(4) + code(2) */
+#define PROTO_LINE_PAYLOAD_SIZE     (26U) /* seq(4)+w(2)+h(2)+x1,y1,x2,y2,th,rho,mag(2x7)+px(4) */
 
 #define PROTO_OK                    (0)
 #define PROTO_ERR_INVALID           (-1)
@@ -97,6 +99,24 @@ int proto_uart_send_blobs(
     uint16_t            img_h,
     const imlib_blob_t *blobs,
     uint8_t             blob_count,
+    const uint8_t     **out_wire_buf
+);
+
+/* Pack & send linear regression line result (PROTO_CMD_LINE_REPORT 0x11) */
+int proto_pack_line(
+    uint32_t            frame_seq,
+    uint16_t            img_w,
+    uint16_t            img_h,
+    const imlib_line_t *line,
+    uint8_t            *out_buf,
+    size_t              out_cap
+);
+
+int proto_uart_send_line(
+    uint32_t            frame_seq,
+    uint16_t            img_w,
+    uint16_t            img_h,
+    const imlib_line_t *line,
     const uint8_t     **out_wire_buf
 );
 

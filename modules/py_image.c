@@ -457,20 +457,145 @@ static mp_obj_t py_image_draw_cross(size_t n_args, const mp_obj_t *pos_args, mp_
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(py_image_draw_cross_obj, 3, py_image_draw_cross);
 
+/* img.median(roi=None) -> self */
+static mp_obj_t py_image_median(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
+    enum { ARG_roi };
+    static const mp_arg_t allowed_args[] = {
+        { MP_QSTR_roi, MP_ARG_OBJ, { .u_obj = mp_const_none } },
+    };
+
+    py_image_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
+    mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
+                     MP_ARRAY_SIZE(allowed_args), allowed_args, args);
+
+    imlib_roi_t roi_storage;
+    const imlib_roi_t *roi = parse_optional_roi(args[ARG_roi].u_obj, &roi_storage);
+
+    int rc = imlib_median_3x3(&self->img, roi);
+    raise_on_imlib_err(rc);
+    return pos_args[0];
+}
+static MP_DEFINE_CONST_FUN_OBJ_KW(py_image_median_obj, 1, py_image_median);
+
+/* img.get_regression(thresholds, roi=None) -> dict or None */
+static mp_obj_t py_image_get_regression(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
+    enum { ARG_thresholds, ARG_roi };
+    static const mp_arg_t allowed_args[] = {
+        { MP_QSTR_thresholds, MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = mp_const_none } },
+        { MP_QSTR_roi,        MP_ARG_OBJ,                   { .u_obj = mp_const_none } },
+    };
+
+    const py_image_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
+    mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
+                     MP_ARRAY_SIZE(allowed_args), allowed_args, args);
+
+    imlib_threshold_t c_thresholds[IMLIB_MAX_THRESHOLDS];
+    size_t num_thresh = parse_thresholds(self->img.pixfmt, args[ARG_thresholds].u_obj, c_thresholds);
+
+    imlib_roi_t roi_storage;
+    const imlib_roi_t *roi = parse_optional_roi(args[ARG_roi].u_obj, &roi_storage);
+
+    imlib_line_t line;
+    int rc = imlib_get_regression(&self->img, c_thresholds, num_thresh, roi, &line);
+    raise_on_imlib_err(rc);
+
+    if (line.pixels == 0U) {
+        return mp_const_none;
+    }
+
+    mp_obj_t d = mp_obj_new_dict(8);
+    mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_x1),        mp_obj_new_int(line.x1));
+    mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_y1),        mp_obj_new_int(line.y1));
+    mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_x2),        mp_obj_new_int(line.x2));
+    mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_y2),        mp_obj_new_int(line.y2));
+    mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_theta),     mp_obj_new_int(line.theta));
+    mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_rho),       mp_obj_new_int(line.rho));
+    mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_magnitude), mp_obj_new_int(line.magnitude));
+    mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_pixels),    mp_obj_new_int_from_uint(line.pixels));
+    return d;
+}
+static MP_DEFINE_CONST_FUN_OBJ_KW(py_image_get_regression_obj, 2, py_image_get_regression);
+
+/* img.fused_find_blobs(thresholds, pixels_threshold=16, area_threshold=16,
+ *                      roi=None, morph=0, denoise=False, lens_k1=0.0) -> list[Blob] */
+static mp_obj_t py_image_fused_find_blobs(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
+    enum {
+        ARG_thresholds,
+        ARG_pixels_threshold,
+        ARG_area_threshold,
+        ARG_roi,
+        ARG_morph,
+        ARG_denoise,
+        ARG_lens_k1,
+    };
+    static const mp_arg_t allowed_args[] = {
+        { MP_QSTR_thresholds,       MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = mp_const_none } },
+        { MP_QSTR_pixels_threshold, MP_ARG_INT,                   { .u_int = 16 } },
+        { MP_QSTR_area_threshold,   MP_ARG_INT,                   { .u_int = 16 } },
+        { MP_QSTR_roi,              MP_ARG_OBJ,                   { .u_obj = mp_const_none } },
+        { MP_QSTR_morph,            MP_ARG_INT,                   { .u_int = IMLIB_MORPH_NONE } },
+        { MP_QSTR_denoise,          MP_ARG_BOOL,                  { .u_bool = false } },
+        { MP_QSTR_lens_k1,          MP_ARG_OBJ,                   { .u_obj = mp_const_none } },
+    };
+
+    const py_image_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
+    mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
+                     MP_ARRAY_SIZE(allowed_args), allowed_args, args);
+
+    imlib_threshold_t c_thresholds[IMLIB_MAX_THRESHOLDS];
+    size_t num_thresh = parse_thresholds(self->img.pixfmt, args[ARG_thresholds].u_obj, c_thresholds);
+
+    imlib_roi_t roi_storage;
+    const imlib_roi_t *roi = parse_optional_roi(args[ARG_roi].u_obj, &roi_storage);
+
+    imlib_pipeline_cfg_t cfg;
+    cfg.lens_k1     = (args[ARG_lens_k1].u_obj == mp_const_none)
+                        ? 0.0f : (float)mp_obj_get_float(args[ARG_lens_k1].u_obj);
+    cfg.denoise_3x3 = args[ARG_denoise].u_bool ? 1U : 0U;
+    cfg.morph_op    = (imlib_morph_op_t)args[ARG_morph].u_int;
+    cfg.min_pixels  = (args[ARG_pixels_threshold].u_int > 0)
+                        ? (uint32_t)args[ARG_pixels_threshold].u_int : 1U;
+    cfg.min_area    = (args[ARG_area_threshold].u_int > 0)
+                        ? (uint32_t)args[ARG_area_threshold].u_int : 1U;
+
+    imlib_blob_t blobs[16];
+    size_t count = 0;
+    imlib_blob_stats_t stats;
+
+    int rc = imlib_fused_find_blobs(
+        &self->img, c_thresholds, num_thresh,
+        roi, &cfg, blobs, 16U, &count, &stats
+    );
+    raise_on_imlib_err(rc);
+
+    mp_obj_t list = mp_obj_new_list(count, NULL);
+    for (size_t i = 0; i < count; ++i) {
+        mp_obj_list_store(list, MP_OBJ_NEW_SMALL_INT(i), py_blob_new(&blobs[i]));
+    }
+    return list;
+}
+static MP_DEFINE_CONST_FUN_OBJ_KW(py_image_fused_find_blobs_obj, 2, py_image_fused_find_blobs);
+
 static const mp_rom_map_elem_t py_image_locals_dict_table[] = {
-    { MP_ROM_QSTR(MP_QSTR_width),          MP_ROM_PTR(&py_image_width_obj) },
-    { MP_ROM_QSTR(MP_QSTR_height),         MP_ROM_PTR(&py_image_height_obj) },
-    { MP_ROM_QSTR(MP_QSTR_size),           MP_ROM_PTR(&py_image_size_obj) },
-    { MP_ROM_QSTR(MP_QSTR_format),         MP_ROM_PTR(&py_image_format_obj) },
-    { MP_ROM_QSTR(MP_QSTR_data_addr),      MP_ROM_PTR(&py_image_data_addr_obj) },
-    { MP_ROM_QSTR(MP_QSTR_find_blobs),     MP_ROM_PTR(&py_image_find_blobs_obj) },
-    { MP_ROM_QSTR(MP_QSTR_get_statistics), MP_ROM_PTR(&py_image_get_statistics_obj) },
-    { MP_ROM_QSTR(MP_QSTR_binary),         MP_ROM_PTR(&py_image_binary_obj) },
-    { MP_ROM_QSTR(MP_QSTR_erode),          MP_ROM_PTR(&py_image_erode_obj) },
-    { MP_ROM_QSTR(MP_QSTR_dilate),         MP_ROM_PTR(&py_image_dilate_obj) },
-    { MP_ROM_QSTR(MP_QSTR_find_edges),     MP_ROM_PTR(&py_image_find_edges_obj) },
-    { MP_ROM_QSTR(MP_QSTR_draw_rectangle), MP_ROM_PTR(&py_image_draw_rectangle_obj) },
-    { MP_ROM_QSTR(MP_QSTR_draw_cross),     MP_ROM_PTR(&py_image_draw_cross_obj) },
+    { MP_ROM_QSTR(MP_QSTR_width),            MP_ROM_PTR(&py_image_width_obj) },
+    { MP_ROM_QSTR(MP_QSTR_height),           MP_ROM_PTR(&py_image_height_obj) },
+    { MP_ROM_QSTR(MP_QSTR_size),             MP_ROM_PTR(&py_image_size_obj) },
+    { MP_ROM_QSTR(MP_QSTR_format),           MP_ROM_PTR(&py_image_format_obj) },
+    { MP_ROM_QSTR(MP_QSTR_data_addr),        MP_ROM_PTR(&py_image_data_addr_obj) },
+    { MP_ROM_QSTR(MP_QSTR_find_blobs),       MP_ROM_PTR(&py_image_find_blobs_obj) },
+    { MP_ROM_QSTR(MP_QSTR_fused_find_blobs), MP_ROM_PTR(&py_image_fused_find_blobs_obj) },
+    { MP_ROM_QSTR(MP_QSTR_get_statistics),   MP_ROM_PTR(&py_image_get_statistics_obj) },
+    { MP_ROM_QSTR(MP_QSTR_get_regression),   MP_ROM_PTR(&py_image_get_regression_obj) },
+    { MP_ROM_QSTR(MP_QSTR_binary),           MP_ROM_PTR(&py_image_binary_obj) },
+    { MP_ROM_QSTR(MP_QSTR_median),           MP_ROM_PTR(&py_image_median_obj) },
+    { MP_ROM_QSTR(MP_QSTR_erode),            MP_ROM_PTR(&py_image_erode_obj) },
+    { MP_ROM_QSTR(MP_QSTR_dilate),           MP_ROM_PTR(&py_image_dilate_obj) },
+    { MP_ROM_QSTR(MP_QSTR_find_edges),       MP_ROM_PTR(&py_image_find_edges_obj) },
+    { MP_ROM_QSTR(MP_QSTR_draw_rectangle),   MP_ROM_PTR(&py_image_draw_rectangle_obj) },
+    { MP_ROM_QSTR(MP_QSTR_draw_cross),       MP_ROM_PTR(&py_image_draw_cross_obj) },
 };
 static MP_DEFINE_CONST_DICT(py_image_locals_dict, py_image_locals_dict_table);
 
@@ -495,11 +620,15 @@ mp_obj_t py_image_new(const image_t *img) {
  * ============================================================================ */
 
 static const mp_rom_map_elem_t image_module_globals_table[] = {
-    { MP_ROM_QSTR(MP_QSTR___name__),  MP_ROM_QSTR(MP_QSTR_image) },
-    { MP_ROM_QSTR(MP_QSTR_Image),     MP_ROM_PTR(&py_image_type) },
-    { MP_ROM_QSTR(MP_QSTR_Blob),      MP_ROM_PTR(&py_blob_type) },
-    { MP_ROM_QSTR(MP_QSTR_GRAYSCALE), MP_ROM_INT(PIXFORMAT_GRAYSCALE) },
-    { MP_ROM_QSTR(MP_QSTR_RGB565),    MP_ROM_INT(PIXFORMAT_RGB565) },
+    { MP_ROM_QSTR(MP_QSTR___name__),    MP_ROM_QSTR(MP_QSTR_image) },
+    { MP_ROM_QSTR(MP_QSTR_Image),       MP_ROM_PTR(&py_image_type) },
+    { MP_ROM_QSTR(MP_QSTR_Blob),        MP_ROM_PTR(&py_blob_type) },
+    { MP_ROM_QSTR(MP_QSTR_GRAYSCALE),   MP_ROM_INT(PIXFORMAT_GRAYSCALE) },
+    { MP_ROM_QSTR(MP_QSTR_RGB565),      MP_ROM_INT(PIXFORMAT_RGB565) },
+    { MP_ROM_QSTR(MP_QSTR_MORPH_NONE),  MP_ROM_INT(IMLIB_MORPH_NONE) },
+    { MP_ROM_QSTR(MP_QSTR_MORPH_ERODE), MP_ROM_INT(IMLIB_MORPH_ERODE) },
+    { MP_ROM_QSTR(MP_QSTR_MORPH_DILATE),MP_ROM_INT(IMLIB_MORPH_DILATE) },
+    { MP_ROM_QSTR(MP_QSTR_MORPH_OPEN),  MP_ROM_INT(IMLIB_MORPH_OPEN) },
 };
 static MP_DEFINE_CONST_DICT(image_module_globals, image_module_globals_table);
 

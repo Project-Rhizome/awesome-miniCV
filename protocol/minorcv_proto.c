@@ -239,3 +239,52 @@ int proto_uart_send_blobs(
     }
     return frame_len;
 }
+
+int proto_pack_line(
+    uint32_t            frame_seq,
+    uint16_t            img_w,
+    uint16_t            img_h,
+    const imlib_line_t *line,
+    uint8_t            *out_buf,
+    size_t              out_cap
+) {
+    if (line == NULL || out_buf == NULL) {
+        return PROTO_ERR_INVALID;
+    }
+    if ((PROTO_LINE_PAYLOAD_SIZE + PROTO_OVERHEAD_SIZE) > out_cap) {
+        return PROTO_ERR_BUFFER_TOO_SMALL;
+    }
+
+    uint8_t payload[PROTO_LINE_PAYLOAD_SIZE];
+    put_u32_le(&payload[0],  frame_seq);
+    put_u16_le(&payload[4],  img_w);
+    put_u16_le(&payload[6],  img_h);
+    put_u16_le(&payload[8],  line->x1);
+    put_u16_le(&payload[10], line->y1);
+    put_u16_le(&payload[12], line->x2);
+    put_u16_le(&payload[14], line->y2);
+    put_u16_le(&payload[16], line->theta);
+    put_u16_le(&payload[18], (uint16_t)line->rho);
+    put_u16_le(&payload[20], line->magnitude);
+    put_u32_le(&payload[22], line->pixels);
+
+    return proto_pack_frame(PROTO_CMD_LINE_REPORT, payload, PROTO_LINE_PAYLOAD_SIZE, out_buf, out_cap);
+}
+
+int proto_uart_send_line(
+    uint32_t            frame_seq,
+    uint16_t            img_w,
+    uint16_t            img_h,
+    const imlib_line_t *line,
+    const uint8_t     **out_wire_buf
+) {
+    int frame_len = proto_pack_line(frame_seq, img_w, img_h, line, s_proto_tx_buf, sizeof(s_proto_tx_buf));
+    if (frame_len < 0) {
+        return frame_len;
+    }
+    board_uart_write_raw(s_proto_tx_buf, (size_t)frame_len);
+    if (out_wire_buf != NULL) {
+        *out_wire_buf = s_proto_tx_buf;
+    }
+    return frame_len;
+}

@@ -25,12 +25,15 @@ from typing import List, Optional, Tuple
 SOF = b"\xAA\x55"
 CMD_HEARTBEAT = 0x01
 CMD_BLOB_REPORT = 0x10
+CMD_LINE_REPORT = 0x11
 HEADER_SIZE = 5
 CRC_SIZE = 2
 BLOB_HDR_FMT = "<IHHB"
 BLOB_HDR_SIZE = struct.calcsize(BLOB_HDR_FMT)      # 9 bytes
 BLOB_ENTRY_FMT = "<HHHHHHIH"
 BLOB_ENTRY_SIZE = struct.calcsize(BLOB_ENTRY_FMT)  # 18 bytes
+LINE_PAYLOAD_FMT = "<IHHHHHHHhHI"
+LINE_PAYLOAD_SIZE = struct.calcsize(LINE_PAYLOAD_FMT)  # 26 bytes
 
 
 @dataclass
@@ -51,6 +54,21 @@ class BlobReport:
     img_w: int
     img_h: int
     blobs: List[Blob]
+
+
+@dataclass
+class LineReport:
+    frame_seq: int
+    img_w: int
+    img_h: int
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+    theta: int
+    rho: int
+    magnitude: int
+    pixels: int
 
 
 def crc16_ccitt(data: bytes) -> int:
@@ -108,6 +126,15 @@ def decode_blob_report(payload: bytes) -> Optional[BlobReport]:
     return BlobReport(seq, img_w, img_h, blobs)
 
 
+def decode_line_report(payload: bytes) -> Optional[LineReport]:
+    if len(payload) != LINE_PAYLOAD_SIZE:
+        return None
+    seq, img_w, img_h, x1, y1, x2, y2, theta, rho, mag, pixels = struct.unpack_from(
+        LINE_PAYLOAD_FMT, payload, 0
+    )
+    return LineReport(seq, img_w, img_h, x1, y1, x2, y2, theta, rho, mag, pixels)
+
+
 def print_frames(frames: List[Tuple[int, bytes]]) -> int:
     for idx, (cmd, payload) in enumerate(frames):
         if cmd == CMD_BLOB_REPORT:
@@ -124,6 +151,16 @@ def print_frames(frames: List[Tuple[int, bytes]]) -> int:
                     f"  Blob #{bi}: rect=({b.x}, {b.y}, {b.w}, {b.h}) "
                     f"center=({b.cx}, {b.cy}) pixels={b.pixels} code=0x{b.code:02X}"
                 )
+        elif cmd == CMD_LINE_REPORT:
+            lrep = decode_line_report(payload)
+            if lrep is None:
+                print(f"[Frame {idx}] CMD=0x{cmd:02X} invalid line payload ({len(payload)} B)")
+                continue
+            print(
+                f"[Frame {idx}] LINE_REPORT seq={lrep.frame_seq} img={lrep.img_w}x{lrep.img_h} "
+                f"({lrep.x1},{lrep.y1})->({lrep.x2},{lrep.y2}) "
+                f"theta={lrep.theta}deg rho={lrep.rho} mag={lrep.magnitude} px={lrep.pixels}"
+            )
         else:
             print(f"[Frame {idx}] CMD=0x{cmd:02X} len={len(payload)} payload={payload.hex(' ').upper()}")
     return len(frames)
