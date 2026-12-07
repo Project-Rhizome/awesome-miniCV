@@ -46,7 +46,7 @@ minorCV/
 ├── ports/                        # 硬件/仿真后端实现
 │   ├── renode/
 │   │   ├── board_renode.c        # Renode 后端：无 PLL 阻塞时钟 + USART1 + SysTick
-│   │   ├── renode_test_img_80x60.h # Flash const 80x60 RGB565 双色块静态测试图
+│   │   ├── renode_test_img_qvga.h  # Flash const QVGA 320x240 RGB565 & VGA 640x480 Gray 测试图
 │   │   └── renode_csi.c          # Renode 后端：SysTick 50ms VSYNC 虚拟摄像头
 │   └── stm32h7/
 │       ├── board_stm32h7.c       # 硬件后端：PWR/PLL 时钟树 + GPIOA/USART1 + SysTick

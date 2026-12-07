@@ -79,3 +79,7 @@ uint32_t csi_get_dropped_frames(void) {
 uint32_t csi_get_vsync_count(void) {
     return 0U;
 }
+
+uint32_t csi_get_buffer_count(void) {
+    return 0U;
+}

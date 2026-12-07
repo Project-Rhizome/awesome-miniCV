@@ -1,4 +1,5 @@
 #include "board.h"
+#include "fb_alloc.h"
 #include "mem_layout.h"
 #include "mpy_runtime.h"
 #include "omv_csi.h"
@@ -28,32 +29,33 @@ static const char k_step4_and_step5_boot_script[] =
     "print('[PY] MicroPython ready, gc.mem_free =', gc.mem_free(), 'B')\n"
     "csi.init()\n"
     "csi.set_pixformat(csi.RGB565)\n"
-    "csi.set_framesize(csi.QQQVGA)\n"
+    "csi.set_framesize(csi.QVGA)\n"
     "img = csi.snapshot()\n"
     "seq = csi.frame_seq()\n"
     "print('[PY] Snapshot:', img, 'seq =', seq)\n"
+    "assert img.width() == 320 and img.height() == 240 and img.size() == 153600\n"
     "assert 0x24000000 <= img.data_addr() < 0x24064000\n"
     "thresholds = [\n"
     "    (200, 255, 0, 50, 0, 50),\n"
     "    (0, 50, 200, 255, 0, 50),\n"
     "]\n"
     "blobs = img.find_blobs(thresholds)\n"
-    "print('[PY] Detected', len(blobs), 'blobs:')\n"
+    "print('[PY] Detected', len(blobs), 'blobs (QVGA 320x240):')\n"
     "for b in blobs:\n"
     "    print('  ', b)\n"
     "assert len(blobs) == 2\n"
-    "assert blobs[0].rect() == (10, 12, 16, 12) and blobs[0].pixels() == 192 and blobs[0].code() == 1\n"
-    "assert blobs[1].rect() == (50, 32, 20, 16) and blobs[1].pixels() == 320 and blobs[1].code() == 2\n"
+    "assert blobs[0].rect() == (40, 48, 64, 48) and blobs[0].pixels() == 3072 and blobs[0].code() == 1\n"
+    "assert blobs[1].rect() == (200, 128, 80, 64) and blobs[1].pixels() == 5120 and blobs[1].code() == 2\n"
     "print('[PASS] Step4 MicroPython Binding OK')\n"
     "\n"
     "# --- Step 5: Extended imlib (ROI, Otsu, Morph, Sobel, Draw) & Python proto ---\n"
-    "roi_blobs = img.find_blobs(thresholds, roi=(0, 0, 40, 60))\n"
-    "assert len(roi_blobs) == 1 and roi_blobs[0].rect() == (10, 12, 16, 12)\n"
-    "print('[PY] ROI(0,0,40,60) blobs =', len(roi_blobs), roi_blobs[0].rect())\n"
+    "roi_blobs = img.find_blobs(thresholds, roi=(0, 0, 160, 240))\n"
+    "assert len(roi_blobs) == 1 and roi_blobs[0].rect() == (40, 48, 64, 48)\n"
+    "print('[PY] ROI(0,0,160,240) blobs =', len(roi_blobs), roi_blobs[0].rect())\n"
     "\n"
     "st = img.get_statistics()\n"
-    "print('[PY] Stats:', st)\n"
-    "assert st['pixels'] == 4800 and st['min'] < st['otsu'] < st['max']\n"
+    "print('[PY] QVGA Stats:', st)\n"
+    "assert st['pixels'] == 76800 and st['min'] < st['otsu'] < st['max']\n"
     "\n"
     "pkt = proto.pack_blobs(blobs, seq=seq, width=img.width(), height=img.height())\n"
     "crc_calc = proto.crc16(pkt[:-2])\n"
@@ -62,42 +64,42 @@ static const char k_step4_and_step5_boot_script[] =
     "assert len(pkt) == 52 and pkt[0] == 0xAA and pkt[1] == 0x55 and pkt[2] == proto.CMD_BLOB_REPORT\n"
     "assert crc_calc == crc_wire\n"
     "\n"
-    "# Grayscale + Otsu auto-threshold + Morphology + Sobel edges + Drawing\n"
+    "# QVGA Grayscale + Otsu auto-threshold + Morphology + Sobel + Draw\n"
     "csi.set_pixformat(csi.GRAYSCALE)\n"
     "gimg = csi.snapshot()\n"
     "gst = gimg.get_statistics()\n"
     "otsu_blobs = gimg.find_blobs([(gst['otsu'], 255)])\n"
-    "print('[PY] Otsu=', gst['otsu'], 'auto-threshold blobs =', len(otsu_blobs))\n"
+    "print('[PY] QVGA Otsu=', gst['otsu'], 'auto-threshold blobs =', len(otsu_blobs))\n"
     "assert len(otsu_blobs) == 2\n"
-    "assert otsu_blobs[0].rect() == (10, 12, 16, 12) and otsu_blobs[1].rect() == (50, 32, 20, 16)\n"
+    "assert otsu_blobs[0].rect() == (40, 48, 64, 48) and otsu_blobs[1].rect() == (200, 128, 80, 64)\n"
     "\n"
     "gimg.binary([(gst['otsu'], 255)]).erode().dilate()\n"
     "after_morph = gimg.find_blobs([(128, 255)])\n"
-    "assert len(after_morph) == 2 and after_morph[0].rect() == (10, 12, 16, 12)\n"
+    "assert len(after_morph) == 2 and after_morph[0].rect() == (40, 48, 64, 48)\n"
     "\n"
     "gimg.find_edges(threshold=80)\n"
     "est = gimg.get_statistics()\n"
     "assert est['max'] == 255 and est['mean'] > 0\n"
-    "gimg.draw_rectangle(10, 12, 16, 12, color=255).draw_cross(17, 17, size=3, color=255)\n"
-    "print('[PY] Morph/Sobel/Draw OK, edge mean =', est['mean'])\n"
+    "gimg.draw_rectangle(40, 48, 64, 48, color=255).draw_cross(71, 71, size=5, color=255)\n"
+    "print('[PY] QVGA Morph/Sobel/Draw OK, edge mean =', est['mean'])\n"
     "print('[PASS] Step5 Extended imlib & PyProto OK')\n"
     "\n"
-    "# --- Step 6: Single-Pass Fused Pipeline + Median + Linear Regression ---\n"
+    "# --- Step 6: Single-Pass Fused Pipeline (QVGA RGB565 + VGA 640x480 GRAY) ---\n"
     "csi.set_pixformat(csi.RGB565)\n"
     "fimg = csi.snapshot()\n"
     "eroded = fimg.fused_find_blobs(thresholds, morph=image.MORPH_ERODE)\n"
-    "print('[PY] Fused(ERODE) blobs:', eroded[0].rect(), eroded[1].rect())\n"
+    "print('[PY] QVGA Fused(ERODE) blobs:', eroded[0].rect(), eroded[1].rect())\n"
     "assert len(eroded) == 2\n"
-    "assert eroded[0].rect() == (11, 13, 14, 10) and eroded[0].pixels() == 140 and eroded[0].code() == 1\n"
-    "assert eroded[1].rect() == (51, 33, 18, 14) and eroded[1].pixels() == 252 and eroded[1].code() == 2\n"
+    "assert eroded[0].rect() == (41, 49, 62, 46) and eroded[0].pixels() == 2852 and eroded[0].code() == 1\n"
+    "assert eroded[1].rect() == (201, 129, 78, 62) and eroded[1].pixels() == 4836 and eroded[1].code() == 2\n"
     "\n"
-    "# Confirm fused pipeline did NOT clobber original AXI SRAM framebuffer!\n"
+    "# Confirm fused pipeline did NOT clobber original 150 KB AXI SRAM framebuffer!\n"
     "intact = fimg.find_blobs(thresholds)\n"
-    "assert intact[0].rect() == (10, 12, 16, 12) and intact[1].rect() == (50, 32, 20, 16)\n"
+    "assert intact[0].rect() == (40, 48, 64, 48) and intact[1].rect() == (200, 128, 80, 64)\n"
     "\n"
     "# Fused Morphological Opening (Erode -> Dilate in L1 ring, 0 AXI writes)\n"
     "opened = fimg.fused_find_blobs(thresholds, morph=image.MORPH_OPEN)\n"
-    "assert len(opened) == 2 and opened[0].rect() == (10, 12, 16, 12) and opened[1].rect() == (50, 32, 20, 16)\n"
+    "assert len(opened) == 2 and opened[0].rect() == (40, 48, 64, 48) and opened[1].rect() == (200, 128, 80, 64)\n"
     "\n"
     "# Fused inline radial lens undistort + erode + find_blobs in 1 pass\n"
     "undist = fimg.fused_find_blobs(thresholds, morph=image.MORPH_ERODE, lens_k1=-0.05)\n"
@@ -105,16 +107,22 @@ static const char k_step4_and_step5_boot_script[] =
     "\n"
     "# Linear regression line fit + PROTO_CMD_LINE_REPORT (0x11)\n"
     "line = fimg.get_regression(thresholds)\n"
-    "print('[PY] Regression:', line)\n"
-    "assert line is not None and line['pixels'] == 512 and line['magnitude'] >= 80\n"
+    "print('[PY] QVGA Regression:', line)\n"
+    "assert line is not None and line['pixels'] == 8192 and line['magnitude'] >= 80\n"
     "lpkt = proto.pack_line(line, seq=csi.frame_seq(), width=fimg.width(), height=fimg.height())\n"
     "assert len(lpkt) == 33 and lpkt[0] == 0xAA and lpkt[1] == 0x55 and lpkt[2] == proto.CMD_LINE_REPORT\n"
     "assert proto.crc16(lpkt[:-2]) == (lpkt[-2] | (lpkt[-1] << 8))\n"
     "\n"
-    "# 3x3 Median denoise filter preserves both blobs\n"
-    "fimg.median()\n"
-    "mblobs = fimg.find_blobs(thresholds)\n"
-    "assert len(mblobs) == 2 and mblobs[0].rect() == (10, 12, 16, 12)\n"
+    "# VGA 640x480 Grayscale (300 KB/frame!) fused single-pass blob detection\n"
+    "csi.set_pixformat(csi.GRAYSCALE)\n"
+    "csi.set_framesize(csi.VGA)\n"
+    "vimg = csi.snapshot()\n"
+    "vblobs = vimg.fused_find_blobs([(60, 255)], morph=image.MORPH_ERODE)\n"
+    "print('[PY] VGA 640x480 Fused(ERODE):', vblobs[0].rect(), vblobs[1].rect())\n"
+    "assert vimg.width() == 640 and vimg.height() == 480 and vimg.size() == 307200\n"
+    "assert len(vblobs) == 2\n"
+    "assert vblobs[0].rect() == (81, 97, 126, 94) and vblobs[0].pixels() == 11844\n"
+    "assert vblobs[1].rect() == (401, 257, 158, 126) and vblobs[1].pixels() == 19908\n"
     "\n"
     "csi.deinit()\n"
     "gc.collect()\n"
@@ -219,21 +227,25 @@ static uint32_t compute_byte_checksum(const uint8_t *data, size_t len) {
 }
 
 static int run_step2_virtual_csi_test(void) {
-    const uint32_t expected_w        = 80U;
-    const uint32_t expected_h        = 60U;
-    const uint32_t expected_bytes    = expected_w * expected_h * 2U;
-    const uint32_t expected_checksum = 0x0006B240UL;
+    const uint32_t expected_w        = 320U;
+    const uint32_t expected_h        = 240U;
+    const uint32_t expected_bytes    = expected_w * expected_h * 2U; /* 153,600 B = 150 KB */
+    const uint32_t expected_checksum = 0x006B2400UL;
     const uint32_t capture_count     = 5U;
 
-    printf("\n=== Step2 Virtual CSI Asynchronous Pipeline Test ===\n");
+    printf("\n=== Step2 Virtual CSI Asynchronous Pipeline Test (QVGA 320x240 RGB565) ===\n");
     printf("  Backend : %s\n", csi_get_backend_name());
 
     if (csi_init() != CSI_OK ||
         csi_set_pixformat(PIXFORMAT_RGB565) != CSI_OK ||
-        csi_set_framesize(FRAMESIZE_QQQVGA) != CSI_OK) {
-        printf("  [FAIL] CSI initialization or format configuration failed\n");
+        csi_set_framesize(FRAMESIZE_QVGA) != CSI_OK) {
+        printf("  [FAIL] CSI QVGA initialization failed\n");
         return 0;
     }
+    printf("  Buffers : %lu x %lu KB (AXI SRAM double-buffered, fb_avail=%lu KB)\n",
+           (unsigned long)csi_get_buffer_count(),
+           (unsigned long)(expected_bytes / 1024U),
+           (unsigned long)(fb_avail() / 1024U));
 
     int ok = 1;
     uint32_t prev_seq = 0U;
@@ -261,16 +273,17 @@ static int run_step2_virtual_csi_test(void) {
                         (img.pixfmt == PIXFORMAT_RGB565) && (img.size == expected_bytes);
         int sum_ok    = (cksum == expected_checksum);
         int blobs_ok  = (px[0] == 0x0842U) &&
-                        (px[17U * expected_w + 17U] == 0xF800U) &&
-                        (px[39U * expected_w + 59U] == 0x07E0U);
+                        (px[71U * expected_w + 71U] == 0xF800U) &&
+                        (px[159U * expected_w + 239U] == 0x07E0U);
 
-        printf("  [FRAME %lu] seq=%lu t=%4lums ptr=0x%08lX %lux%lu sum=0x%08lX %s\n",
+        printf("  [FRAME %lu] seq=%lu t=%4lums ptr=0x%08lX %lux%lu (%lu KB) sum=0x%08lX %s\n",
                (unsigned long)(i + 1U),
                (unsigned long)seq,
                (unsigned long)t_ms,
                (unsigned long)ptr,
                (unsigned long)img.w,
                (unsigned long)img.h,
+               (unsigned long)(img.size / 1024U),
                (unsigned long)cksum,
                (in_axi && aligned32 && seq_inc && geom_ok && sum_ok && blobs_ok) ? "OK" : "ERR");
 

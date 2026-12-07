@@ -8,8 +8,10 @@
  * Built-in `proto` Python Module
  *
  * Exposes binary frame protocol (0xAA55 + CMD + LEN + Payload + CRC16) to Python:
- *   - proto.pack_blobs(blobs, seq=0, width=80, height=60) -> bytes
- *   - proto.send_blobs(blobs, seq=0, width=80, height=60) -> int (bytes sent)
+ *   - proto.pack_blobs(blobs, seq=0, width=320, height=240) -> bytes
+ *   - proto.send_blobs(blobs, seq=0, width=320, height=240) -> int (bytes sent)
+ *   - proto.pack_line(line, seq=0, width=320, height=240) -> bytes
+ *   - proto.send_line(line, seq=0, width=320, height=240) -> int (bytes sent)
  *   - proto.crc16(buf) -> int (CRC-16/CCITT-FALSE)
  * ============================================================================ */
 
@@ -32,14 +34,14 @@ static uint8_t extract_blob_list(mp_obj_t list_obj, imlib_blob_t *out_blobs) {
     return (uint8_t)len;
 }
 
-/* proto.pack_blobs(blobs, seq=0, width=80, height=60) -> bytes */
+/* proto.pack_blobs(blobs, seq=0, width=320, height=240) -> bytes */
 static mp_obj_t py_proto_pack_blobs(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     enum { ARG_blobs, ARG_seq, ARG_width, ARG_height };
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_blobs,  MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = mp_const_none } },
         { MP_QSTR_seq,    MP_ARG_INT,                   { .u_int = 0 } },
-        { MP_QSTR_width,  MP_ARG_INT,                   { .u_int = 80 } },
-        { MP_QSTR_height, MP_ARG_INT,                   { .u_int = 60 } },
+        { MP_QSTR_width,  MP_ARG_INT,                   { .u_int = 320 } },
+        { MP_QSTR_height, MP_ARG_INT,                   { .u_int = 240 } },
     };
 
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
@@ -65,14 +67,14 @@ static mp_obj_t py_proto_pack_blobs(size_t n_args, const mp_obj_t *pos_args, mp_
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(py_proto_pack_blobs_obj, 1, py_proto_pack_blobs);
 
-/* proto.send_blobs(blobs, seq=0, width=80, height=60) -> int (bytes sent) */
+/* proto.send_blobs(blobs, seq=0, width=320, height=240) -> int (bytes sent) */
 static mp_obj_t py_proto_send_blobs(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     enum { ARG_blobs, ARG_seq, ARG_width, ARG_height };
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_blobs,  MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = mp_const_none } },
         { MP_QSTR_seq,    MP_ARG_INT,                   { .u_int = 0 } },
-        { MP_QSTR_width,  MP_ARG_INT,                   { .u_int = 80 } },
-        { MP_QSTR_height, MP_ARG_INT,                   { .u_int = 60 } },
+        { MP_QSTR_width,  MP_ARG_INT,                   { .u_int = 320 } },
+        { MP_QSTR_height, MP_ARG_INT,                   { .u_int = 240 } },
     };
 
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
@@ -116,14 +118,14 @@ static void extract_line_dict(mp_obj_t dict_obj, imlib_line_t *out) {
     out->pixels    = (uint32_t)mp_obj_get_int(mp_obj_subscr(dict_obj, MP_ROM_QSTR(MP_QSTR_pixels), MP_OBJ_SENTINEL));
 }
 
-/* proto.pack_line(line_dict, seq=0, width=80, height=60) -> bytes */
+/* proto.pack_line(line_dict, seq=0, width=320, height=240) -> bytes */
 static mp_obj_t py_proto_pack_line(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     enum { ARG_line, ARG_seq, ARG_width, ARG_height };
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_line,   MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = mp_const_none } },
         { MP_QSTR_seq,    MP_ARG_INT,                   { .u_int = 0 } },
-        { MP_QSTR_width,  MP_ARG_INT,                   { .u_int = 80 } },
-        { MP_QSTR_height, MP_ARG_INT,                   { .u_int = 60 } },
+        { MP_QSTR_width,  MP_ARG_INT,                   { .u_int = 320 } },
+        { MP_QSTR_height, MP_ARG_INT,                   { .u_int = 240 } },
     };
 
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
@@ -147,14 +149,14 @@ static mp_obj_t py_proto_pack_line(size_t n_args, const mp_obj_t *pos_args, mp_m
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(py_proto_pack_line_obj, 1, py_proto_pack_line);
 
-/* proto.send_line(line_dict, seq=0, width=80, height=60) -> int */
+/* proto.send_line(line_dict, seq=0, width=320, height=240) -> int */
 static mp_obj_t py_proto_send_line(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     enum { ARG_line, ARG_seq, ARG_width, ARG_height };
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_line,   MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = mp_const_none } },
         { MP_QSTR_seq,    MP_ARG_INT,                   { .u_int = 0 } },
-        { MP_QSTR_width,  MP_ARG_INT,                   { .u_int = 80 } },
-        { MP_QSTR_height, MP_ARG_INT,                   { .u_int = 60 } },
+        { MP_QSTR_width,  MP_ARG_INT,                   { .u_int = 320 } },
+        { MP_QSTR_height, MP_ARG_INT,                   { .u_int = 240 } },
     };
 
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];

@@ -49,7 +49,7 @@ try {
         throw "Renode executable not found at: $RenodeExe"
     }
 
-    $output = & $RenodeExe --disable-xwt --port -1 -e "include @sim/run.resc; sleep 7; quit" 2>&1 | Out-String
+    $output = & $RenodeExe --disable-xwt --port -1 -e "include @sim/run.resc; sleep 14; quit" 2>&1 | Out-String
     Write-Host $output
 
     $requiredMarkers = @(

@@ -7,10 +7,10 @@
 *Zero-HAL Bare-Metal STM32H743 · Single-Pass Fused Vision Pipeline · ARMv7E-M SIMD · 480 MHz ITCM/DTCM · Embedded MicroPython · Renode CI · Desktop Studio*
 
 [![Platform](https://img.shields.io/badge/MCU-STM32H743%20Cortex--M7%20%40%20480MHz-03234B?style=for-the-badge&logo=stmicroelectronics)](ARCHITECTURE.md)
+[![Resolution](https://img.shields.io/badge/Verified-QVGA%20320x240%20%26%20VGA%20640x480-1565C0?style=for-the-badge)](src/bench_imlib.c)
 [![Runtime](https://img.shields.io/badge/Runtime-MicroPython%20Zero--Copy-2B2728?style=for-the-badge&logo=python)](modules/)
 [![Simulation](https://img.shields.io/badge/Sim-Renode%201.17%20CI%20Verified-00A86B?style=for-the-badge)](sim/)
-[![Footprint](https://img.shields.io/badge/Release%20Flash-121.7%20KB%20(5.8%25)-FF6F00?style=for-the-badge)](CMakeLists.txt)
-[![Speedup](https://img.shields.io/badge/Fused%20Pipeline-Up%20to%2050.3x%20Faster-E53935?style=for-the-badge)](lib/imlib/pipeline.c)
+[![Speedup](https://img.shields.io/badge/QVGA%20Fused%20Pipeline-4.13x%20(482%20FPS)-E53935?style=for-the-badge)](lib/imlib/pipeline.c)
 
 </div>
 
@@ -30,39 +30,48 @@
 - **把 STM32H743 每一块硅片都用出花**：
   - **ITCM (64 KB @ `0x00000000`)**：开机自动搬运全部热点 CV 算子 + MicroPython 字节码解释主循环 `mp_execute_bytecode`，实现 480 MHz 零等待双发射取指（已驻留 **29.2 KB**）；
   - **DTCM (128 KB @ `0x20000000`)**：主栈 + 128 B 亮度查表 + 256 B 多色阈值位掩码表，每像素分类退化为 3 次零等待查表 + 2 次按位与；
-  - **AXI SRAM (512 KB @ `0x24000000`)**：400 KB OpenMV 风格共享视觉池（三缓冲 `vbuffer` 向上生长、`fb_alloc` 32B 对齐栈向下生长，碰撞触发可捕获 OOM 回调，绝不静默踩踏）；
+  - **AXI SRAM (512 KB @ `0x24000000`)**：400 KB OpenMV 风格自适应共享视觉池（按分辨率自动切换缓冲深度：QVGA RGB565 150 KB 双缓冲 / QVGA 灰度 75 KB 三缓冲 / VGA 灰度 300 KB 单缓冲，始终保留 ≥64 KB `fb_alloc` 32B 对齐栈向下生长，碰撞触发可捕获 OOM 回调，绝不静默踩踏）；
   - **D2 SRAM (288 KB @ `0x30000000`)**：MPU 独立划出 32 KB **Non-Cacheable** `.d2_dma` 专供 USART1 DMA1 环形队列（921,600 bps 零 CPU 空等）与二进制协议缓冲，64 KB 硬限幅 C 小堆 + 128 KB MicroPython GC 堆，**彻底物理隔离图像池**。
 - **双后端无缝切换 + Renode 全链路 CI**：一个 CMake 宏 `-DTARGET_BACKEND=RENODE|STM32H7_HW` 在仿真与真机之间零改动切换；没买板子也能用 Renode 跑完 Step 0 ~ Step 6 全套真实 Cortex-M7 指令集回归。
 - **开箱即用桌面端上位机 `minorCV Studio`**：纯 Python 标准库 `tkinter` 打造，零强制依赖，支持真机串口、**一键拉起 Renode 解析**、20 FPS Demo 演示流、实时色块/巡线画布叠加、交互式融合流水线代码生成与 REPL 一键下发。
 
 ---
 
-## 硬核实测战报（Cortex-M7 `DWT CYCCNT` @ 480 MHz）
+## 硬核实测战报（原生 QVGA `320×240` & VGA `640×480` · `DWT CYCCNT` @ 480 MHz）
 
-所有数据均由固件内建 [bench_imlib.c](src/bench_imlib.c) 通过 Cortex-M7 `DWT->CYCCNT` 硬件周期计数器在 Renode 中逐周期实测，**零估算、零水分**：
+所有数据均由固件内建 [bench_imlib.c](src/bench_imlib.c) 通过 Cortex-M7 `DWT->CYCCNT` 硬件周期计数器在 Renode 中对**全尺寸生产分辨率**（**QVGA 320×240 RGB565 150 KB** 与 **VGA 640×480 灰度 300 KB**）逐周期实测，**零估算、零水分、零内存泄漏**：
 
-### 1. 算子内循环优化（DTCM 查表 + 3 行滑窗 + 32 位宽读写 + ARMv7E-M SIMD + ITCM + `-O3`）
+### 1. 原生 QVGA `320×240` RGB565（150 KB / 76,800 px，AXI 双缓冲）实测
 
-| 视觉算子基准测试 | 初始基线 Cycles (耗时) | 优化后 Cycles (耗时) | **实测加速** | 优化前 `fb_alloc` | 优化后 `fb_alloc` | **内存降幅** |
-| :--- | ---: | ---: | :---: | ---: | ---: | :---: |
-| `find_blobs` RGB565 80×60 (2色) | 453,659 (945 μs) | **60,360 (125 μs)** | **7.52×** | 14,176 B | 14,176 B | 0 B 泄漏 |
-| `stats + Otsu` RGB565 80×60 | 277,939 (579 μs) | **51,528 (107 μs)** | **5.39×** | 1,088 B | 1,088 B | 0 B 泄漏 |
-| `binary` RGB565 80×60 | 456,308 (950 μs) | **46,762 (97 μs)** | **9.76×** | 0 B | 0 B | — |
-| `erode_3x3` RGB565 80×60 | 2,649,537 (5,519 μs) | **156,967 (327 μs)** | **16.88×** | 9,664 B | **832 B** | **-91.4%** |
-| `sobel_3x3` RGB565 80×60 | 722,322 (1,504 μs) | **144,472 (300 μs)** | **5.00×** | 4,864 B | **320 B** | **-93.4%** |
-| `find_blobs` GRAY 160×120 | 802,848 (1,672 μs) | **89,345 (186 μs)** | **8.99×** | 14,816 B | 14,816 B | 0 B 泄漏 |
-| `dilate_3x3` GRAY 160×120 (`USUB8+SEL`) | 3,395,681 (7,074 μs) | **148,262 (308 μs)** | **22.90×** | 19,264 B | **544 B** | **-97.2%** |
-| `sobel_3x3` GRAY 160×120 | 1,917,072 (3,993 μs) | **460,737 (959 μs)** | **4.16×** | 19,264 B | **544 B** | **-97.2%** |
-| `get_regression` RGB565 80×60 | — | **43,322 (90 μs)** | — | — | **0 B** | 零临时内存 |
+| 视觉算子（ITCM + DTCM LUT + 3 行滑窗 + ARMv7E-M SIMD + `-O3`） | 实测 Cycles | 耗时 @ 480 MHz | **理论吞吐 FPS** | `fb_alloc` 峰值 | 内存降幅（vs 整帧拷贝） |
+| :--- | ---: | ---: | :---: | ---: | :---: |
+| `find_blobs` (2 组 RGB565 阈值) | 867,310 | **1.81 ms** | **553 FPS** | 16,096 B | 0 B 泄漏 |
+| **`fused_find_blobs`（单遍融合：二值化+3×3腐蚀+找色块）** | **994,925** | **2.07 ms** | **482 FPS** | **18,432 B** | **AXI 读 750 KB → 150 KB** |
+| `get_regression`（线性回归巡线） | 652,015 | **1.36 ms** | **736 FPS** | **0 B** | 零临时内存 |
+| `get_statistics`（直方图 + Otsu 自动阈值） | 675,594 | **1.41 ms** | **710 FPS** | 1,088 B | 0 B 泄漏 |
+| `binary`（原地 RGB565 查表二值化） | 701,650 | **1.46 ms** | **684 FPS** | **0 B** | 零临时内存 |
+| `erode_3x3`（3 行环形滑窗腐蚀） | 2,543,831 | **5.30 ms** | **188 FPS** | **2,976 B** | **-98.0%** (vs 150 KB) |
+| `sobel_3x3`（3 行环形滑窗梯度） | 2,346,474 | **4.89 ms** | **204 FPS** | **1,024 B** | **-99.3%** (vs 150 KB) |
 
-### 2. 单遍融合算子 vs 非融合 3 遍流水线（`binary → erode_3x3 → find_blobs`）
+### 2. 原生 VGA `640×480` Grayscale（300 KB / 307,200 px，AXI 单缓冲）实测
 
-| 流水线场景 | 初始未优化 3 遍 | 已优化非融合 3 遍 | **单遍融合算子 (`fused_find_blobs`)** | **融合再加速** | **AXI SRAM 带宽** |
-| :--- | ---: | ---: | ---: | :---: | :---: |
-| **RGB565 80×60** | 3,559,504 cyc (7.42 ms) | 262,719 cyc (547 μs) | **70,822 cyc (147 μs)** | **3.70×**（总计 **50.3×**） | 5× 读写 → **1× 只读 / 0 写回** |
-| **GRAY 160×120** | ~4,800,000+ cyc | 287,033 cyc (598 μs) | **177,325 cyc (369 μs)** | **1.61×**（真机 D-Cache 下更大） | 5× 读写 → **1× 只读 / 0 写回** |
+| 视觉算子（30 万像素大图，400 KB AXI 池内零溢出） | 实测 Cycles | 耗时 @ 480 MHz | **理论吞吐 FPS** | `fb_alloc` 峰值 | 内存降幅（vs 300 KB 拷贝） |
+| :--- | ---: | ---: | :---: | ---: | :---: |
+| `find_blobs` GRAY 640×480 | 1,282,503 | **2.67 ms** | **374 FPS** | 18,656 B | 0 B 泄漏 |
+| **`fused_find_blobs`（单遍融合：二值化+3×3腐蚀+找色块）** | **2,627,349** | **5.47 ms** | **182 FPS** | **23,232 B** | **AXI 读 1.5 MB → 300 KB** |
+| `dilate_3x3` GRAY 640×480 (`__USUB8 + __SEL` 4px SIMD) | 2,288,583 | **4.77 ms** | **209 FPS** | **1,984 B** | **-99.3%** (vs 300 KB) |
+| `sobel_3x3` GRAY 640×480（3 行环形滑窗梯度） | 7,445,716 | **15.51 ms** | **64 FPS** | **1,984 B** | **-99.3%** (vs 300 KB) |
 
-> **极致的固件体量**：含完整 MicroPython 编译器 + REPL + GC + 全部 `imlib` 融合/SIMD 视觉库 + 二进制通信协议 + DMA2D/JPEG 硬件加速驱动，**Release (`-flto=auto`) 仅占 121.7 KB Flash（5.80%）与 2.2 KB DTCM（1.71%）**！
+### 3. 单遍融合算子 vs 已优化非融合 3 遍流水线（`binary → erode_3x3 → find_blobs`）
+
+| 生产分辨率场景 | 已优化非融合 3 遍 | **单遍融合算子 (`fused_find_blobs`)** | **实测加速** | **AXI SRAM 总流量** |
+| :--- | ---: | ---: | :---: | :---: |
+| **QVGA `320×240` RGB565 (150 KB)** | 4,110,743 cyc (8.56 ms) | **994,925 cyc (2.07 ms / 482 FPS)** | **4.13×** | **750 KB → 150 KB (-80%)** |
+| **VGA `640×480` GRAY (300 KB)** | 4,337,165 cyc (9.04 ms) | **2,627,349 cyc (5.47 ms / 182 FPS)** | **1.65×** | **1,500 KB → 300 KB (-80%)** |
+
+> **注**：在真实 STM32H743 硬件（16 KB L1 D-Cache）上，非融合 3 遍反复冲刷 150–300 KB D-Cache 会叠加严重的 Cache Miss 惩罚，单遍融合算子的真实端到端加速比还将高于上述纯指令周期比值。
+>
+> **极致的固件体量**：含完整 MicroPython 编译器 + REPL + GC + 全部 `imlib` 融合/SIMD 视觉库 + 二进制通信协议 + DMA2D/JPEG 硬件加速驱动，**真机 Release (`-flto=auto`) 仅占 132.7 KB Flash（6.48%）与 2.9 KB DTCM（2.29%）**！
 
 ---
 
@@ -111,13 +120,13 @@ import csi, image, proto
 
 csi.init()
 csi.set_pixformat(csi.RGB565)      # 支持 RGB565 / GRAYSCALE
-csi.set_framesize(csi.QQQVGA)      # 80x60，亦支持 QQVGA / QVGA / VGA
+csi.set_framesize(csi.QVGA)        # 原生 QVGA 320x240 (150 KB 双缓冲)，亦支持 VGA 640x480 灰度
 
 img = csi.snapshot()               # 零拷贝 Image 包装对象，img.data_addr() 直指 AXI SRAM
 st  = img.get_statistics()         # 直方图 + Otsu 自动阈值 {'mean','median','otsu',...}
 
 # 单遍流式融合算子：去畸变 -> 3x3 降噪 -> 二值化 -> 位并行腐蚀/膨胀/开运算 -> 找色块
-# 全程仅读 AXI SRAM 1 遍、0 写回原图！
+# QVGA 320x240 RGB565 实测仅 2.07 ms (482 FPS)，全程只读 AXI SRAM 1 遍、0 写回原图！
 thresholds = [
     (200, 255, 0, 50, 0, 50),      # Code 0x01: 红色目标
     (0, 50, 200, 255, 0, 50),      # Code 0x02: 绿色目标
@@ -127,10 +136,10 @@ blobs = img.fused_find_blobs(
     morph=image.MORPH_ERODE,       # MORPH_NONE / MORPH_ERODE / MORPH_DILATE / MORPH_OPEN
     denoise=False,
     lens_k1=0.0,                   # 可选径向去畸变系数 (如 -0.15)
-    roi=(0, 0, 80, 60),
+    roi=(0, 0, 320, 240),
 )
 
-# 线性回归巡线 (90 us, 0 B 临时内存) & 3x3 中值滤波
+# 线性回归巡线 (QVGA 仅 1.36 ms, 0 B 临时内存) & 3x3 中值滤波
 line = img.get_regression(thresholds)
 img.median()
 

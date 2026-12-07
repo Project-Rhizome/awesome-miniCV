@@ -87,7 +87,7 @@ def generate_mpy_pipeline_script(
         "import csi, image, proto",
         "csi.init()",
         "csi.set_pixformat(csi.RGB565)",
-        "csi.set_framesize(csi.QQQVGA)",
+        "csi.set_framesize(csi.QVGA)",
         f"thresholds = [({r_lo}, {r_hi}, {g_lo}, {g_hi}, {b_lo}, {b_hi})]",
         "while True:",
         "    img = csi.snapshot()",
@@ -105,29 +105,30 @@ def generate_mpy_pipeline_script(
 
 
 def run_studio_self_test() -> int:
-    # 1. Verify blob & line round-trip pack/parse
+    # 1. Verify blob & line round-trip pack/parse (QVGA 320x240)
     demo_blobs = [
-        pp.Blob(10, 12, 16, 12, 17, 17, 192, 1),
-        pp.Blob(50, 32, 20, 16, 59, 39, 320, 2),
+        pp.Blob(40, 48, 64, 48, 71, 71, 3072, 1),
+        pp.Blob(200, 128, 80, 64, 239, 159, 5120, 2),
     ]
-    demo_line = pp.LineReport(7, 80, 60, 0, 7, 79, 51, 29, 15, 92, 512)
+    demo_line = pp.LineReport(7, 320, 240, 0, 32, 319, 200, 28, 56, 94, 8192)
     stream = (
         b"\x00\xFFnoise"
-        + pack_demo_blob_frame(7, 80, 60, demo_blobs)
+        + pack_demo_blob_frame(7, 320, 240, demo_blobs)
         + b"text"
-        + pack_demo_line_frame(7, 80, 60, demo_line)
+        + pack_demo_line_frame(7, 320, 240, demo_line)
     )
     frames = pp.parse_stream(stream)
     assert len(frames) == 2
     brep = pp.decode_blob_report(frames[0][1])
     lrep = pp.decode_line_report(frames[1][1])
-    assert brep is not None and brep.frame_seq == 7 and len(brep.blobs) == 2
-    assert lrep is not None and lrep.frame_seq == 7 and lrep.theta == 29 and lrep.pixels == 512
+    assert brep is not None and brep.frame_seq == 7 and brep.img_w == 320 and brep.img_h == 240 and len(brep.blobs) == 2
+    assert lrep is not None and lrep.frame_seq == 7 and lrep.theta == 28 and lrep.pixels == 8192
 
     # 2. Verify MicroPython fused pipeline code generator
     script = generate_mpy_pipeline_script(
-        200, 255, 0, 50, 0, 50, "MORPH_OPEN", True, -0.15, True, (0, 0, 80, 60), True
+        200, 255, 0, 50, 0, 50, "MORPH_OPEN", True, -0.15, True, (0, 0, 160, 240), True
     )
+    assert "csi.set_framesize(csi.QVGA)" in script
     assert "img.fused_find_blobs(" in script
     assert "image.MORPH_OPEN" in script
     assert "lens_k1=-0.15" in script
@@ -167,8 +168,8 @@ def launch_gui() -> int:
             self.demo_running = False
             self.demo_seq = 0
 
-            self.img_w = 80
-            self.img_h = 60
+            self.img_w = 320
+            self.img_h = 240
             self.last_blobs: List[pp.Blob] = []
             self.last_line: Optional[pp.LineReport] = None
             self.last_seq = 0
@@ -304,7 +305,7 @@ def launch_gui() -> int:
                 self.denoise_var.get(),
                 self.k1_var.get(),
                 self.roi_var.get(),
-                (0, 0, 40, 60),
+                (0, 0, 160, 240),
                 self.send_uart_var.get(),
             )
             self.script_box.delete("1.0", tk.END)
@@ -380,11 +381,11 @@ def launch_gui() -> int:
             def worker():
                 try:
                     proc = subprocess.run(
-                        [renode_cmd, "--disable-xwt", "--port", "-1", "-e", "include @sim/run.resc; sleep 6; quit"],
+                        [renode_cmd, "--disable-xwt", "--port", "-1", "-e", "include @sim/run.resc; sleep 12; quit"],
                         cwd=str(repo_root),
                         capture_output=True,
                         text=True,
-                        timeout=30,
+                        timeout=45,
                     )
                     out = proc.stdout + "\n" + proc.stderr
                     # Extract printed 52-byte hex frame from firmware log
@@ -413,17 +414,17 @@ def launch_gui() -> int:
                 return
             self.demo_seq += 1
             t = self.demo_seq * 0.12
-            b0x = int(10 + 6 * math.sin(t))
-            b0y = int(12 + 4 * math.cos(t))
-            b1x = int(50 + 5 * math.cos(t * 0.8))
-            b1y = int(32 + 5 * math.sin(t * 0.8))
+            b0x = int(40 + 24 * math.sin(t))
+            b0y = int(48 + 16 * math.cos(t))
+            b1x = int(200 + 20 * math.cos(t * 0.8))
+            b1y = int(128 + 20 * math.sin(t * 0.8))
             blobs = [
-                pp.Blob(b0x, b0y, 16, 12, b0x + 8, b0y + 6, 192, 1),
-                pp.Blob(b1x, b1y, 20, 16, b1x + 10, b1y + 8, 320, 2),
+                pp.Blob(b0x, b0y, 64, 48, b0x + 32, b0y + 24, 3072, 1),
+                pp.Blob(b1x, b1y, 80, 64, b1x + 40, b1y + 32, 5120, 2),
             ]
-            line = pp.LineReport(self.demo_seq, 80, 60, b0x + 8, b0y + 6, b1x + 10, b1y + 8, 28, 14, 94, 512)
-            for pkt in (pack_demo_blob_frame(self.demo_seq, 80, 60, blobs),
-                        pack_demo_line_frame(self.demo_seq, 80, 60, line)):
+            line = pp.LineReport(self.demo_seq, 320, 240, b0x + 32, b0y + 24, b1x + 40, b1y + 32, 28, 56, 94, 8192)
+            for pkt in (pack_demo_blob_frame(self.demo_seq, 320, 240, blobs),
+                        pack_demo_line_frame(self.demo_seq, 320, 240, line)):
                 for cmd, payload in pp.parse_stream(pkt):
                     self.rx_queue.put(("frame", cmd, payload))
             self.root.after(50, self._tick_demo)
@@ -472,18 +473,21 @@ def launch_gui() -> int:
             sx = self.canvas_w / max(1, self.img_w)
             sy = self.canvas_h / max(1, self.img_h)
 
-            # Coordinate grid
-            for gx in range(0, self.img_w + 1, 10):
+            # Coordinate grid (adaptive step for QQQVGA / QVGA / VGA)
+            step = 40 if self.img_w >= 320 else 10
+            for gx in range(0, self.img_w + 1, step):
                 x = gx * sx
                 c.create_line(x, 0, x, self.canvas_h, fill="#1E2029")
-            for gy in range(0, self.img_h + 1, 10):
+            for gy in range(0, self.img_h + 1, step):
                 y = gy * sy
                 c.create_line(0, y, self.canvas_w, y, fill="#1E2029")
 
             # Optional ROI preview rectangle
             if self.roi_var.get():
-                c.create_rectangle(0, 0, 40 * sx, 60 * sy, outline="#FFB86C", dash=(4, 3), width=2)
-                c.create_text(6, 10, text="ROI (0,0,40,60)", fill="#FFB86C", anchor=tk.W, font=("Consolas", 9))
+                roi_w = self.img_w // 2
+                roi_h = self.img_h
+                c.create_rectangle(0, 0, roi_w * sx, roi_h * sy, outline="#FFB86C", dash=(4, 3), width=2)
+                c.create_text(6, 10, text=f"ROI (0,0,{roi_w},{roi_h})", fill="#FFB86C", anchor=tk.W, font=("Consolas", 9))
 
             # Draw Blobs
             for idx, b in enumerate(self.last_blobs):

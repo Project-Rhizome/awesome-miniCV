@@ -6,26 +6,25 @@
 #include "board.h"
 #include "fb_alloc.h"
 #include "framebuffer.h"
-#include "renode_test_img_80x60.h"
+#include "mem_layout.h"
+#include "renode_test_img_qvga.h"
 
 #include <string.h>
 
 /* ============================================================================
- * Renode Virtual Camera Sensor Backend
+ * Renode Virtual Camera Sensor Backend (Production QVGA 320x240 & VGA 640x480)
  *
- * Simulates an asynchronous hardware camera pipeline:
- *   1. SysTick 1 ms interrupt counts down a 50 ms VSYNC period (20 FPS).
- *   2. On each simulated VSYNC, the ISR acquires a free AXI SRAM vbuffer,
- *      copies the Flash const 80x60 RGB565 test pattern (or converts it to
- *      8-bit grayscale), and pushes the buffer into the framebuffer FIFO —
- *      mirroring real STM32H7 DCMI + DMA Frame-Complete ISR behavior.
- *   3. csi_snapshot() releases the previously consumed frame, waits cleanly
- *      with WFI up to timeout_ms, and returns the latest ready frame pointer
- *      zero-copy directly from AXI SRAM.
+ * Adaptive OpenMV-style buffering inside AXI SRAM 400 KB pool (_fb_base.._fb_end):
+ *   - QQVGA (160x120 RGB565, 37.5 KB) : Triple-buffered (3 slots = 112.5 KB)
+ *   - QVGA  (320x240 GRAY,   75   KB) : Triple-buffered (3 slots = 225   KB)
+ *   - QVGA  (320x240 RGB565, 150  KB) : Double-buffered (2 slots = 300   KB, 100 KB fb_alloc)
+ *   - VGA   (640x480 GRAY,   300  KB) : Single-buffered (1 slot  = 300   KB, 100 KB fb_alloc)
+ *
+ * Always guarantees >= 64 KB headroom for fb_alloc temporary vision buffers!
  * ============================================================================ */
 
 #define RENODE_CSI_VSYNC_PERIOD_MS  (50U)
-#define RENODE_CSI_BUFFER_COUNT     (3U) /* Triple buffering: 1 active + 1 ready + 1 ISR capture */
+#define RENODE_CSI_MIN_FB_ALLOC_B   (64U * 1024U)
 
 static framebuffer_t    s_fb;
 static vbuffer_t       *s_active_vbuf    = NULL;
@@ -33,6 +32,7 @@ static pixformat_t      s_pixfmt         = PIXFORMAT_INVALID;
 static framesize_t      s_framesize      = FRAMESIZE_INVALID;
 static uint32_t         s_width          = 0U;
 static uint32_t         s_height         = 0U;
+static uint32_t         s_buf_count      = 0U;
 static volatile uint8_t s_initialized    = 0U;
 static volatile uint8_t s_streaming      = 0U;
 static volatile uint32_t s_vsync_ms      = 0U;
@@ -47,7 +47,19 @@ static inline uint8_t rgb565_to_gray(uint16_t px) {
     return (uint8_t)((r * 77U + g * 150U + b * 29U) >> 8);
 }
 
-/* Reconfigure AXI SRAM triple-buffer pool whenever pixformat & framesize are both set */
+static uint32_t select_buffer_count(uint32_t frame_bytes) {
+    size_t pool_size = mem_span(_fb_base, _fb_end);
+    uint32_t aligned = (frame_bytes + (FB_BUFFER_ALIGNMENT - 1U)) & ~(FB_BUFFER_ALIGNMENT - 1U);
+
+    for (uint32_t n = FB_MAX_BUFFERS; n >= 1U; --n) {
+        size_t needed = (size_t)aligned * (size_t)n;
+        if (needed + RENODE_CSI_MIN_FB_ALLOC_B <= pool_size) {
+            return n;
+        }
+    }
+    return 0U;
+}
+
 static int renode_csi_reconfigure_fb(void) {
     if (s_pixfmt == PIXFORMAT_INVALID || s_framesize == FRAMESIZE_INVALID) {
         return CSI_OK;
@@ -59,51 +71,83 @@ static int renode_csi_reconfigure_fb(void) {
     }
 
     uint32_t frame_bytes = s_width * s_height * bpp;
+    uint32_t buf_count   = select_buffer_count(frame_bytes);
+    if (buf_count == 0U) {
+        return CSI_ERR_NOMEM;
+    }
 
-    /* Pause ISR producer while reconfiguring framebuffer pool */
     s_streaming   = 0U;
     s_active_vbuf = NULL;
     s_last_seq    = 0U;
     s_vsync_ms    = 0U;
+    s_buf_count   = 0U;
 
     framebuffer_deinit(&s_fb);
-    if (framebuffer_init(&s_fb, RENODE_CSI_BUFFER_COUNT, frame_bytes) != 0) {
+    if (framebuffer_init(&s_fb, buf_count, frame_bytes) != 0) {
         return CSI_ERR_NOMEM;
     }
 
+    s_buf_count = buf_count;
     s_streaming = 1U;
     return CSI_OK;
 }
 
-/* Fill destination AXI SRAM vbuffer from Flash const 80x60 RGB565 test pattern */
+static const uint16_t *qvga_flash_row(uint32_t y) {
+    if (y >= 48U && y <= 95U) {
+        return k_qvga_row_blob1;
+    }
+    if (y >= 128U && y <= 191U) {
+        return k_qvga_row_blob2;
+    }
+    return k_qvga_row_bg;
+}
+
+static const uint8_t *vga_flash_row(uint32_t y) {
+    if (y >= 96U && y <= 191U) {
+        return k_vga_row_blob1;
+    }
+    if (y >= 256U && y <= 383U) {
+        return k_vga_row_blob2;
+    }
+    return k_vga_row_bg;
+}
+
+/* Fill AXI SRAM vbuffer directly from native Flash const scanlines */
 static void fill_vbuffer_from_flash(vbuffer_t *vb) {
-    uint32_t w = s_width;
-    uint32_t h = s_height;
+    const uint32_t w = s_width;
+    const uint32_t h = s_height;
 
     if (s_pixfmt == PIXFORMAT_RGB565) {
-        uint32_t bytes = w * h * 2U;
-        if (w == RENODE_TEST_IMG_W && h == RENODE_TEST_IMG_H) {
-            memcpy(vb->data, k_renode_test_img_80x60_rgb565, bytes);
-        } else {
-            uint16_t *dst = (uint16_t *)vb->data;
+        uint16_t *dst = (uint16_t *)vb->data;
+        if (w == RENODE_QVGA_W && h == RENODE_QVGA_H) {
+            /* Native 320x240 RGB565 fast memcpy row-by-row from Flash .rodata */
             for (uint32_t y = 0U; y < h; ++y) {
-                uint32_t sy = (y * RENODE_TEST_IMG_H) / h;
-                const uint16_t *src_row = &k_renode_test_img_80x60_rgb565[sy * RENODE_TEST_IMG_W];
+                memcpy(&dst[y * w], qvga_flash_row(y), w * sizeof(uint16_t));
+            }
+        } else {
+            for (uint32_t y = 0U; y < h; ++y) {
+                const uint16_t *src = qvga_flash_row((y * RENODE_QVGA_H) / h);
+                uint16_t *drow = &dst[y * w];
                 for (uint32_t x = 0U; x < w; ++x) {
-                    uint32_t sx = (x * RENODE_TEST_IMG_W) / w;
-                    dst[y * w + x] = src_row[sx];
+                    drow[x] = src[(x * RENODE_QVGA_W) / w];
                 }
             }
         }
-        vb->size = bytes;
+        vb->size = w * h * 2U;
     } else if (s_pixfmt == PIXFORMAT_GRAYSCALE) {
         uint8_t *dst = vb->data;
-        for (uint32_t y = 0U; y < h; ++y) {
-            uint32_t sy = (y * RENODE_TEST_IMG_H) / h;
-            const uint16_t *src_row = &k_renode_test_img_80x60_rgb565[sy * RENODE_TEST_IMG_W];
-            for (uint32_t x = 0U; x < w; ++x) {
-                uint32_t sx = (x * RENODE_TEST_IMG_W) / w;
-                dst[y * w + x] = rgb565_to_gray(src_row[sx]);
+        if (w == RENODE_VGA_W && h == RENODE_VGA_H) {
+            /* Native 640x480 VGA grayscale fast memcpy from Flash .rodata */
+            for (uint32_t y = 0U; y < h; ++y) {
+                memcpy(&dst[y * w], vga_flash_row(y), w);
+            }
+        } else {
+            for (uint32_t y = 0U; y < h; ++y) {
+                const uint16_t *src = qvga_flash_row((y * RENODE_QVGA_H) / h);
+                uint8_t *drow = &dst[y * w];
+                for (uint32_t x = 0U; x < w; ++x) {
+                    drow[x] = rgb565_to_gray(src[(x * RENODE_QVGA_W) / w]);
+                }
             }
         }
         vb->size = w * h;
@@ -114,7 +158,6 @@ static void fill_vbuffer_from_flash(vbuffer_t *vb) {
     vb->pixfmt = s_pixfmt;
 }
 
-/* Simulated VSYNC + DMA Frame Complete ISR (invoked from SysTick_Handler every 1 ms) */
 static void renode_csi_systick_isr(uint32_t tick_ms) {
     (void)tick_ms;
 
@@ -130,7 +173,6 @@ static void renode_csi_systick_isr(uint32_t tick_ms) {
 
     vbuffer_t *vb = framebuffer_get_free(&s_fb);
     if (vb == NULL) {
-        /* All vbuffers occupied by consumer/ready queue -> drop frame cleanly */
         s_dropped_count++;
         return;
     }
@@ -151,6 +193,7 @@ int csi_init(void) {
     s_framesize     = FRAMESIZE_INVALID;
     s_width         = 0U;
     s_height        = 0U;
+    s_buf_count     = 0U;
     s_vsync_ms      = 0U;
     s_vsync_count   = 0U;
     s_dropped_count = 0U;
@@ -159,7 +202,6 @@ int csi_init(void) {
     framebuffer_deinit(&s_fb);
     fb_alloc_init();
 
-    /* Start 1 ms SysTick heartbeat and attach virtual VSYNC ISR hook */
     board_systick_init();
     board_set_systick_callback(renode_csi_systick_isr);
 
@@ -171,6 +213,7 @@ void csi_deinit(void) {
     s_streaming = 0U;
     board_set_systick_callback(NULL);
     s_active_vbuf = NULL;
+    s_buf_count   = 0U;
     framebuffer_deinit(&s_fb);
     s_initialized = 0U;
 }
@@ -208,7 +251,6 @@ int csi_snapshot(image_t *img, uint32_t timeout_ms) {
         return CSI_ERR_NOT_READY;
     }
 
-    /* Release the buffer held by the previous snapshot back to ISR producer */
     if (s_active_vbuf != NULL) {
         (void)framebuffer_release(&s_fb, s_active_vbuf);
         s_active_vbuf = NULL;
@@ -220,7 +262,6 @@ int csi_snapshot(image_t *img, uint32_t timeout_ms) {
     for (;;) {
         vbuffer_t *vb = framebuffer_pop(&s_fb);
         if (vb != NULL) {
-            /* Drain any older stale frames so we always return the latest frame zero-copy */
             latest = vb;
             while (framebuffer_ready_count(&s_fb) > 0U) {
                 vbuffer_t *newer = framebuffer_pop(&s_fb);
@@ -237,20 +278,17 @@ int csi_snapshot(image_t *img, uint32_t timeout_ms) {
             return CSI_ERR_TIMEOUT;
         }
 
-        /* Sleep cleanly until next SysTick interrupt */
         __asm__ volatile("wfi");
     }
 
     s_active_vbuf = latest;
     s_last_seq    = latest->seq;
-
-    /* Zero-copy: img->data points straight to the AXI SRAM vbuffer */
     framebuffer_vbuf_to_image(latest, img);
     return CSI_OK;
 }
 
 const char *csi_get_backend_name(void) {
-    return "renode-virtual-csi (SysTick 50ms VSYNC)";
+    return "renode-virtual-csi (QVGA/VGA SysTick 50ms VSYNC)";
 }
 
 uint32_t csi_get_frame_seq(void) {
@@ -263,4 +301,8 @@ uint32_t csi_get_dropped_frames(void) {
 
 uint32_t csi_get_vsync_count(void) {
     return s_vsync_count;
+}
+
+uint32_t csi_get_buffer_count(void) {
+    return s_buf_count;
 }

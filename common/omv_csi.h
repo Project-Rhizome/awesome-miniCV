@@ -45,6 +45,7 @@ const char *csi_get_backend_name(void);
 uint32_t    csi_get_frame_seq(void);
 uint32_t    csi_get_dropped_frames(void);
 uint32_t    csi_get_vsync_count(void);
+uint32_t    csi_get_buffer_count(void);
 
 /* Utility: resolve framesize_t to (width, height) */
 static inline int csi_framesize_dims(framesize_t fs, uint32_t *out_w, uint32_t *out_h) {

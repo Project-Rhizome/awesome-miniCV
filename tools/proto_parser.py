@@ -167,12 +167,12 @@ def print_frames(frames: List[Tuple[int, bytes]]) -> int:
 
 
 def run_self_test() -> int:
-    # Exact 52-byte wire frame emitted by minorCV firmware for Step 2/3/4 test image
+    # Exact 52-byte wire frame emitted by minorCV firmware for native QVGA 320x240 test image
     sample_hex = (
-        "AA 55 10 2D 00 01 00 00 00 50 00 3C 00 02 0A 00 "
-        "0C 00 10 00 0C 00 11 00 11 00 C0 00 00 00 01 00 "
-        "32 00 20 00 14 00 10 00 3B 00 27 00 40 01 00 00 "
-        "02 00 1F BC"
+        "AA 55 10 2D 00 01 00 00 00 40 01 F0 00 02 28 00 "
+        "30 00 40 00 30 00 47 00 47 00 00 0C 00 00 01 00 "
+        "C8 00 80 00 50 00 40 00 EF 00 9F 00 00 14 00 00 "
+        "02 00 13 2C"
     )
     noisy_stream = b"\x00\xFFnoise\xAA\x00" + bytes.fromhex(sample_hex) + b"tail\r\n"
     frames = parse_stream(noisy_stream)
@@ -181,10 +181,10 @@ def run_self_test() -> int:
     assert cmd == CMD_BLOB_REPORT
     rep = decode_blob_report(payload)
     assert rep is not None
-    assert rep.frame_seq == 1 and rep.img_w == 80 and rep.img_h == 60
+    assert rep.frame_seq == 1 and rep.img_w == 320 and rep.img_h == 240
     assert len(rep.blobs) == 2
-    assert (rep.blobs[0].x, rep.blobs[0].y, rep.blobs[0].w, rep.blobs[0].h, rep.blobs[0].pixels, rep.blobs[0].code) == (10, 12, 16, 12, 192, 1)
-    assert (rep.blobs[1].x, rep.blobs[1].y, rep.blobs[1].w, rep.blobs[1].h, rep.blobs[1].pixels, rep.blobs[1].code) == (50, 32, 20, 16, 320, 2)
+    assert (rep.blobs[0].x, rep.blobs[0].y, rep.blobs[0].w, rep.blobs[0].h, rep.blobs[0].pixels, rep.blobs[0].code) == (40, 48, 64, 48, 3072, 1)
+    assert (rep.blobs[1].x, rep.blobs[1].y, rep.blobs[1].w, rep.blobs[1].h, rep.blobs[1].pixels, rep.blobs[1].code) == (200, 128, 80, 64, 5120, 2)
 
     # Confirm 1-bit flip is rejected by CRC16
     corrupted = bytearray(bytes.fromhex(sample_hex))

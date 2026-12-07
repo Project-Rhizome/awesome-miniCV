@@ -9,11 +9,11 @@
 #include <string.h>
 
 /* ============================================================================
- * Step 3 End-to-End Test:
+ * Step 3 End-to-End Test (Native QVGA 320x240 = 150 KB RGB565 / 75 KB GRAY):
  *   Virtual CSI Capture -> Pure C imlib_find_blobs() -> Protocol UART Frame
  * ============================================================================ */
 
-static int assert_expected_blobs(
+static int assert_expected_qvga_blobs(
     const imlib_blob_t *blobs,
     size_t count,
     uint16_t expected_code0,
@@ -24,18 +24,18 @@ static int assert_expected_blobs(
         return 0;
     }
 
-    /* Preset Blob #1: x=[10..25], y=[12..23] -> (10, 12, 16, 12), 192 px */
-    int b0_ok = (blobs[0].x == 10U) && (blobs[0].y == 12U) &&
-                (blobs[0].w == 16U) && (blobs[0].h == 12U) &&
-                (blobs[0].pixels == 192U) && (blobs[0].code == expected_code0);
+    /* Preset QVGA Blob #1: x=[40..103], y=[48..95] -> (40, 48, 64, 48), 3072 px */
+    int b0_ok = (blobs[0].x == 40U) && (blobs[0].y == 48U) &&
+                (blobs[0].w == 64U) && (blobs[0].h == 48U) &&
+                (blobs[0].pixels == 3072U) && (blobs[0].code == expected_code0);
 
-    /* Preset Blob #2: x=[50..69], y=[32..47] -> (50, 32, 20, 16), 320 px */
-    int b1_ok = (blobs[1].x == 50U) && (blobs[1].y == 32U) &&
-                (blobs[1].w == 20U) && (blobs[1].h == 16U) &&
-                (blobs[1].pixels == 320U) && (blobs[1].code == expected_code1);
+    /* Preset QVGA Blob #2: x=[200..279], y=[128..191] -> (200, 128, 80, 64), 5120 px */
+    int b1_ok = (blobs[1].x == 200U) && (blobs[1].y == 128U) &&
+                (blobs[1].w == 80U)  && (blobs[1].h == 64U) &&
+                (blobs[1].pixels == 5120U) && (blobs[1].code == expected_code1);
 
     if (!b0_ok || !b1_ok) {
-        printf("  [FAIL] Blob coordinates/pixels mismatch!\n");
+        printf("  [FAIL] QVGA blob coordinates/pixels mismatch!\n");
         return 0;
     }
     return 1;
@@ -70,31 +70,29 @@ static void print_blobs_and_stats(
 }
 
 int run_step3_imlib_and_protocol_test(void) {
-    printf("\n=== Step3 Pure C imlib & Protocol Verification ===\n");
+    printf("\n=== Step3 Pure C imlib & Protocol Verification (QVGA 320x240) ===\n");
 
     if (csi_init() != CSI_OK ||
         csi_set_pixformat(PIXFORMAT_RGB565) != CSI_OK ||
-        csi_set_framesize(FRAMESIZE_QQQVGA) != CSI_OK) {
-        printf("  [FAIL] CSI setup failed for Step 3\n");
+        csi_set_framesize(FRAMESIZE_QVGA) != CSI_OK) {
+        printf("  [FAIL] CSI QVGA setup failed for Step 3\n");
         return 0;
     }
 
     int ok = 1;
 
-    /* ------------------------------------------------------------------------
-     * 1. RGB565 multi-threshold blob detection on live virtual CSI frame
-     * ------------------------------------------------------------------------ */
+    /* 1. QVGA RGB565 (150 KB) multi-threshold blob detection */
     image_t rgb_img;
     if (csi_snapshot(&rgb_img, 500U) != CSI_OK) {
-        printf("  [FAIL] RGB565 csi_snapshot() failed\n");
+        printf("  [FAIL] QVGA RGB565 csi_snapshot() failed\n");
         csi_deinit();
         return 0;
     }
     uint32_t rgb_seq = csi_get_frame_seq();
 
     const imlib_threshold_t rgb_thresholds[2] = {
-        IMLIB_THRESH_RGB(200U, 255U, 0U, 50U, 0U, 50U),   /* Code 0x01: Red   */
-        IMLIB_THRESH_RGB(0U, 50U, 200U, 255U, 0U, 50U),   /* Code 0x02: Green */
+        IMLIB_THRESH_RGB(200U, 255U, 0U, 50U, 0U, 50U),
+        IMLIB_THRESH_RGB(0U, 50U, 200U, 255U, 0U, 50U),
     };
 
     imlib_blob_t rgb_blobs[8];
@@ -106,33 +104,30 @@ int run_step3_imlib_and_protocol_test(void) {
         16U, 16U,
         rgb_blobs, 8U, &rgb_count, &rgb_stats
     );
-    print_blobs_and_stats("RGB565", rgb_blobs, rgb_count, &rgb_stats);
+    print_blobs_and_stats("QVGA RGB565", rgb_blobs, rgb_count, &rgb_stats);
 
     if (rc != IMLIB_OK ||
         rgb_stats.fb_alloc_peak_bytes == 0U ||
         rgb_stats.fb_alloc_leaked_bytes != 0U ||
         fb_alloc_get_used() != 0U ||
-        !assert_expected_blobs(rgb_blobs, rgb_count, 0x01U, 0x02U)) {
+        !assert_expected_qvga_blobs(rgb_blobs, rgb_count, 0x01U, 0x02U)) {
         ok = 0;
     }
 
-    /* ------------------------------------------------------------------------
-     * 2. Grayscale threshold blob detection on live virtual CSI frame
-     * ------------------------------------------------------------------------ */
+    /* 2. QVGA Grayscale (75 KB) threshold blob detection */
     if (csi_set_pixformat(PIXFORMAT_GRAYSCALE) != CSI_OK) {
-        printf("  [FAIL] Switching CSI to GRAYSCALE failed\n");
+        printf("  [FAIL] Switching CSI to QVGA GRAYSCALE failed\n");
         csi_deinit();
         return 0;
     }
 
     image_t gray_img;
     if (csi_snapshot(&gray_img, 500U) != CSI_OK) {
-        printf("  [FAIL] GRAYSCALE csi_snapshot() failed\n");
+        printf("  [FAIL] QVGA GRAYSCALE csi_snapshot() failed\n");
         csi_deinit();
         return 0;
     }
 
-    /* Background ~8, Red ~74, Green ~147 -> [60..255] isolates both blobs */
     const imlib_threshold_t gray_thresholds[1] = {
         IMLIB_THRESH_GRAY(60U, 255U),
     };
@@ -146,21 +141,19 @@ int run_step3_imlib_and_protocol_test(void) {
         16U, 16U,
         gray_blobs, 8U, &gray_count, &gray_stats
     );
-    print_blobs_and_stats("GRAY", gray_blobs, gray_count, &gray_stats);
+    print_blobs_and_stats("QVGA GRAY", gray_blobs, gray_count, &gray_stats);
 
     if (rc != IMLIB_OK ||
         gray_stats.fb_alloc_peak_bytes == 0U ||
         gray_stats.fb_alloc_leaked_bytes != 0U ||
         fb_alloc_get_used() != 0U ||
-        !assert_expected_blobs(gray_blobs, gray_count, 0x01U, 0x01U)) {
+        !assert_expected_qvga_blobs(gray_blobs, gray_count, 0x01U, 0x01U)) {
         ok = 0;
     }
 
     csi_deinit();
 
-    /* ------------------------------------------------------------------------
-     * 3. Pack RGB565 blob results into binary protocol frame & send via UART
-     * ------------------------------------------------------------------------ */
+    /* 3. Pack QVGA RGB565 blob results into binary protocol frame & send via UART */
     const uint8_t *wire_buf = NULL;
     printf("  [PROTO] Emitting raw binary frame over USART1 (0xAA55 + CMD + LEN + Payload + CRC16):\n");
     int frame_len = proto_uart_send_blobs(
@@ -177,7 +170,6 @@ int run_step3_imlib_and_protocol_test(void) {
         printf("  [FAIL] proto_uart_send_blobs() failed (rc=%d)\n", frame_len);
         ok = 0;
     } else {
-        /* Confirm TX buffer lives in D2 SRAM .d2_dma pool */
         uintptr_t tx_addr = mem_addr(wire_buf);
         int tx_in_d2 = (tx_addr >= mem_addr(__d2_dma_start__)) &&
                        ((tx_addr + (size_t)frame_len) <= mem_addr(__d2_dma_end__));
@@ -192,7 +184,6 @@ int run_step3_imlib_and_protocol_test(void) {
         }
         printf("\n");
 
-        /* Round-trip verify CRC16 and decoded fields */
         uint8_t dec_cmd = 0U;
         const uint8_t *dec_payload = NULL;
         uint16_t dec_plen = 0U;
@@ -209,7 +200,6 @@ int run_step3_imlib_and_protocol_test(void) {
                                  dec_blobs, 8U, &dec_cnt)
             : vrc;
 
-        /* Verify single-bit corruption is caught by CRC16 */
         uint8_t corrupted[PROTO_MAX_FRAME_SIZE];
         memcpy(corrupted, wire_buf, (size_t)frame_len);
         corrupted[PROTO_HEADER_SIZE] ^= 0x01U;
@@ -221,8 +211,8 @@ int run_step3_imlib_and_protocol_test(void) {
                        (urc == PROTO_OK) &&
                        (dec_cmd == PROTO_CMD_BLOB_REPORT) &&
                        (dec_seq == rgb_seq) &&
-                       (dec_w == 80U) && (dec_h == 60U) &&
-                       assert_expected_blobs(dec_blobs, dec_cnt, 0x01U, 0x02U) &&
+                       (dec_w == 320U) && (dec_h == 240U) &&
+                       assert_expected_qvga_blobs(dec_blobs, dec_cnt, 0x01U, 0x02U) &&
                        (crc_reject_rc == PROTO_ERR_BAD_CRC);
 
         printf("  [PROTO] CRC16 verify=%s, unpack=%s, corruption_reject=%s\n",
