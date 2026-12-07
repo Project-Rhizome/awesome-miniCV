@@ -1,0 +1,14 @@
+build-renode/
+build-hw/
+build*/
+*.o
+*.obj
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.log
+__pycache__/
+*.pyc
+.vscode/

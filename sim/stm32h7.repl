@@ -1,0 +1,67 @@
+// ============================================================================
+// Renode Platform Description for minorCV (STM32H743 Minimal Vision Target)
+//
+// Memory map matches stm32h743.ld and ST RM0433 1:1:
+//   ITCM      : 0x00000000 (  64 KB)
+//   FLASH     : 0x08000000 (2048 KB)
+//   DTCM      : 0x20000000 ( 128 KB) - Main stack (MSP) + hot globals
+//   AXI SRAM  : 0x24000000 ( 512 KB) - Framebuffer + fb_alloc temp stack
+//   D2 SRAM   : 0x30000000 ( 288 KB) - SRAM1 (128K) + SRAM2 (128K) + SRAM3 (32K)
+//   D3 SRAM   : 0x38000000 (  64 KB) - SRAM4
+// ============================================================================
+
+cpu: CPU.CortexM @ sysbus
+    cpuType: "cortex-m7"
+    numberOfMPURegions: 16
+    nvic: nvic
+
+nvic: IRQControllers.NVIC @ sysbus 0xE000E000
+    priorityMask: 0xF0
+    systickFrequency: 480000000
+    -> cpu@0
+
+dwt: Miscellaneous.DWT @ sysbus 0xE0001000
+    frequency: 480000000
+
+// ----------------------------------------------------------------------------
+// Multi-Domain Memory Regions (STM32H743)
+// ----------------------------------------------------------------------------
+itcm: Memory.MappedMemory @ sysbus 0x00000000
+    size: 0x00010000
+
+flash: Memory.MappedMemory @ sysbus 0x08000000
+    size: 0x00200000
+
+dtcm: Memory.MappedMemory @ sysbus 0x20000000
+    size: 0x00020000
+
+axiSram: Memory.MappedMemory @ sysbus 0x24000000
+    size: 0x00080000
+
+// D2 Domain SRAM1 (128 KB) + SRAM2 (128 KB) + SRAM3 (32 KB) = 288 KB contiguous
+sram1: Memory.MappedMemory @ sysbus 0x30000000
+    size: 0x00020000
+
+sram2: Memory.MappedMemory @ sysbus 0x30020000
+    size: 0x00020000
+
+sram3: Memory.MappedMemory @ sysbus 0x30040000
+    size: 0x00008000
+
+// D3 Domain SRAM4 (64 KB)
+sram4: Memory.MappedMemory @ sysbus 0x38000000
+    size: 0x00010000
+
+// ----------------------------------------------------------------------------
+// Core Peripherals (RCC, GPIOA, USART1)
+// ----------------------------------------------------------------------------
+rcc: Miscellaneous.STM32H7_RCC @ sysbus 0x58024400
+    nvic: nvic
+    dwt: dwt
+
+gpioPortA: GPIOPort.STM32_GPIOPort @ sysbus <0x58020000, +0x400>
+    numberOfAFs: 16
+
+usart1: UART.STM32F7_USART @ sysbus 0x40011000
+    frequency: 200000000
+    IRQ -> nvic@37

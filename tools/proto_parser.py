@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Host PC parser & verifier for the minorCV binary UART protocol.
+
+Wire format (Little-Endian):
+  [0]     0xAA (SOF0)
+  [1]     0x55 (SOF1)
+  [2]     CMD  (0x10 = BLOB_REPORT)
+  [3..4]  LEN  (uint16 LE payload byte length)
+  [5..]   PAYLOAD
+  [-2..]  CRC16 (uint16 LE CRC-16/CCITT-FALSE over bytes [0 .. 5+LEN-1])
+
+Usage examples:
+  python tools/proto_parser.py --self-test
+  python tools/proto_parser.py --hex "AA 55 10 2D 00 ..."
+  python tools/proto_parser.py --file capture.bin
+  python tools/proto_parser.py --port COM5 --baud 115200   # requires pyserial
+"""
+
+import argparse
+import struct
+import sys
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+SOF = b"\xAA\x55"
+CMD_HEARTBEAT = 0x01
+CMD_BLOB_REPORT = 0x10
+HEADER_SIZE = 5
+CRC_SIZE = 2
+BLOB_HDR_FMT = "<IHHB"
+BLOB_HDR_SIZE = struct.calcsize(BLOB_HDR_FMT)      # 9 bytes
+BLOB_ENTRY_FMT = "<HHHHHHIH"
+BLOB_ENTRY_SIZE = struct.calcsize(BLOB_ENTRY_FMT)  # 18 bytes
+
+
+@dataclass
+class Blob:
+    x: int
+    y: int
+    w: int
+    h: int
+    cx: int
+    cy: int
+    pixels: int
+    code: int
+
+
+@dataclass
+class BlobReport:
+    frame_seq: int
+    img_w: int
+    img_h: int
+    blobs: List[Blob]
+
+
+def crc16_ccitt(data: bytes) -> int:
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+def parse_stream(buf: bytes) -> List[Tuple[int, bytes]]:
+    """Scan an arbitrary byte stream for valid 0xAA55 CRC-verified frames."""
+    frames: List[Tuple[int, bytes]] = []
+    i = 0
+    n = len(buf)
+    while i + HEADER_SIZE + CRC_SIZE <= n:
+        if buf[i : i + 2] != SOF:
+            i += 1
+            continue
+        cmd = buf[i + 2]
+        plen = struct.unpack_from("<H", buf, i + 3)[0]
+        total = HEADER_SIZE + plen + CRC_SIZE
+        if plen > 240 or i + total > n:
+            i += 1
+            continue
+        frame = buf[i : i + total]
+        wire_crc = struct.unpack_from("<H", frame, HEADER_SIZE + plen)[0]
+        calc_crc = crc16_ccitt(frame[: HEADER_SIZE + plen])
+        if wire_crc == calc_crc:
+            payload = frame[HEADER_SIZE : HEADER_SIZE + plen]
+            frames.append((cmd, payload))
+            i += total
+        else:
+            i += 1
+    return frames
+
+
+def decode_blob_report(payload: bytes) -> Optional[BlobReport]:
+    if len(payload) < BLOB_HDR_SIZE:
+        return None
+    seq, img_w, img_h, cnt = struct.unpack_from(BLOB_HDR_FMT, payload, 0)
+    expected = BLOB_HDR_SIZE + cnt * BLOB_ENTRY_SIZE
+    if len(payload) != expected:
+        return None
+    blobs: List[Blob] = []
+    off = BLOB_HDR_SIZE
+    for _ in range(cnt):
+        x, y, w, h, cx, cy, pixels, code = struct.unpack_from(BLOB_ENTRY_FMT, payload, off)
+        blobs.append(Blob(x, y, w, h, cx, cy, pixels, code))
+        off += BLOB_ENTRY_SIZE
+    return BlobReport(seq, img_w, img_h, blobs)
+
+
+def print_frames(frames: List[Tuple[int, bytes]]) -> int:
+    for idx, (cmd, payload) in enumerate(frames):
+        if cmd == CMD_BLOB_REPORT:
+            rep = decode_blob_report(payload)
+            if rep is None:
+                print(f"[Frame {idx}] CMD=0x{cmd:02X} invalid blob payload ({len(payload)} B)")
+                continue
+            print(
+                f"[Frame {idx}] BLOB_REPORT seq={rep.frame_seq} "
+                f"img={rep.img_w}x{rep.img_h} count={len(rep.blobs)}"
+            )
+            for bi, b in enumerate(rep.blobs):
+                print(
+                    f"  Blob #{bi}: rect=({b.x}, {b.y}, {b.w}, {b.h}) "
+                    f"center=({b.cx}, {b.cy}) pixels={b.pixels} code=0x{b.code:02X}"
+                )
+        else:
+            print(f"[Frame {idx}] CMD=0x{cmd:02X} len={len(payload)} payload={payload.hex(' ').upper()}")
+    return len(frames)
+
+
+def run_self_test() -> int:
+    # Exact 52-byte wire frame emitted by minorCV firmware for Step 2/3/4 test image
+    sample_hex = (
+        "AA 55 10 2D 00 01 00 00 00 50 00 3C 00 02 0A 00 "
+        "0C 00 10 00 0C 00 11 00 11 00 C0 00 00 00 01 00 "
+        "32 00 20 00 14 00 10 00 3B 00 27 00 40 01 00 00 "
+        "02 00 1F BC"
+    )
+    noisy_stream = b"\x00\xFFnoise\xAA\x00" + bytes.fromhex(sample_hex) + b"tail\r\n"
+    frames = parse_stream(noisy_stream)
+    assert len(frames) == 1, f"Expected 1 frame, got {len(frames)}"
+    cmd, payload = frames[0]
+    assert cmd == CMD_BLOB_REPORT
+    rep = decode_blob_report(payload)
+    assert rep is not None
+    assert rep.frame_seq == 1 and rep.img_w == 80 and rep.img_h == 60
+    assert len(rep.blobs) == 2
+    assert (rep.blobs[0].x, rep.blobs[0].y, rep.blobs[0].w, rep.blobs[0].h, rep.blobs[0].pixels, rep.blobs[0].code) == (10, 12, 16, 12, 192, 1)
+    assert (rep.blobs[1].x, rep.blobs[1].y, rep.blobs[1].w, rep.blobs[1].h, rep.blobs[1].pixels, rep.blobs[1].code) == (50, 32, 20, 16, 320, 2)
+
+    # Confirm 1-bit flip is rejected by CRC16
+    corrupted = bytearray(bytes.fromhex(sample_hex))
+    corrupted[5] ^= 0x01
+    assert len(parse_stream(bytes(corrupted))) == 0
+
+    print_frames(frames)
+    print("[PASS] Host proto_parser.py self-test OK")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="minorCV binary protocol parser")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in protocol self-test")
+    parser.add_argument("--hex", type=str, help="Hex string of captured wire bytes")
+    parser.add_argument("--file", type=str, help="Path to binary capture file")
+    parser.add_argument("--port", type=str, help="Serial port (e.g. COM5 or /dev/ttyUSB0)")
+    parser.add_argument("--baud", type=int, default=115200, help="Serial baud rate (default 115200)")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    if args.hex:
+        frames = parse_stream(bytes.fromhex(args.hex))
+        if print_frames(frames) == 0:
+            print("No valid frames found.")
+            return 1
+        return 0
+
+    if args.file:
+        with open(args.file, "rb") as f:
+            frames = parse_stream(f.read())
+        if print_frames(frames) == 0:
+            print("No valid frames found.")
+            return 1
+        return 0
+
+    if args.port:
+        try:
+            import serial  # type: ignore
+        except ImportError:
+            print("Install pyserial first: pip install pyserial", file=sys.stderr)
+            return 2
+
+        print(f"Listening on {args.port} @ {args.baud} bps (Ctrl+C to stop)...")
+        rx_buf = bytearray()
+        with serial.Serial(args.port, args.baud, timeout=0.1) as ser:
+            try:
+                while True:
+                    chunk = ser.read(256)
+                    if chunk:
+                        rx_buf.extend(chunk)
+                        frames = parse_stream(bytes(rx_buf))
+                        if frames:
+                            print_frames(frames)
+                            rx_buf.clear()
+                        elif len(rx_buf) > 4096:
+                            del rx_buf[:-256]
+            except KeyboardInterrupt:
+                return 0
+
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

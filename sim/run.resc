@@ -1,0 +1,22 @@
+:name: minorCV STM32H743 Step0
+:description: Boot minorCV firmware on simulated STM32H743 and inspect USART1 output.
+
+$name ?= "minorcv-stm32h743"
+$bin  ?= $ORIGIN/../build-renode/minorcv.elf
+
+using sysbus
+mach create $name
+
+machine LoadPlatformDescription $ORIGIN/stm32h7.repl
+
+# Open interactive UART analyzer window (in GUI mode)
+showAnalyzer sysbus.usart1
+
+macro reset
+"""
+    sysbus LoadELF $bin
+    cpu VectorTableOffset 0x08000000
+"""
+
+runMacro $reset
+start
