@@ -18,7 +18,12 @@
 #define AHB4PERIPH_BASE     (0x58020000UL)
 
 #define USART1_BASE         (APB2PERIPH_BASE + 0x1000UL) /* 0x40011000 */
+#define DMA1_BASE           (AHB1PERIPH_BASE + 0x0000UL) /* 0x40020000 */
+#define DMAMUX1_BASE        (AHB1PERIPH_BASE + 0x0800UL) /* 0x40020800 */
+#define DMA2D_BASE          (AHB3PERIPH_BASE + 0x1000UL) /* 0x52001000 */
 #define FLASH_R_BASE        (AHB3PERIPH_BASE + 0x2000UL) /* 0x52002000 */
+#define JPEG_BASE           (AHB3PERIPH_BASE + 0x3000UL) /* 0x52003000 */
+#define SYSCFG_BASE         (0x58000400UL)
 #define GPIOA_BASE          (AHB4PERIPH_BASE + 0x0000UL) /* 0x58020000 */
 #define RCC_BASE            (AHB4PERIPH_BASE + 0x4400UL) /* 0x58024400 */
 #define PWR_BASE            (AHB4PERIPH_BASE + 0x4800UL) /* 0x58024800 */
@@ -80,7 +85,10 @@ typedef struct {
     __IO uint32_t PLL2FRACR;    /* 0x3C */
     __IO uint32_t PLL3DIVR;     /* 0x40 */
     __IO uint32_t PLL3FRACR;    /* 0x44 */
-    uint32_t      RESERVED2[38];/* 0x48 .. 0xDC */
+    uint32_t      RESERVED2[35];/* 0x48 .. 0xD0 */
+    __IO uint32_t AHB3ENR;      /* 0xD4 */
+    __IO uint32_t AHB1ENR;      /* 0xD8 */
+    __IO uint32_t AHB2ENR;      /* 0xDC */
     __IO uint32_t AHB4ENR;      /* 0xE0 */
     __IO uint32_t APB3ENR;      /* 0xE4 */
     __IO uint32_t APB1LENR;     /* 0xE8 */
@@ -121,8 +129,23 @@ typedef struct {
 #define RCC_PLLCFGR_DIVQ1EN         (1UL << 17)
 #define RCC_PLLCFGR_DIVR1EN         (1UL << 18)
 
+#define RCC_AHB3ENR_DMA2DEN     (1UL << 4)
+#define RCC_AHB3ENR_JPGDECEN    (1UL << 5)
+#define RCC_AHB1ENR_DMA1EN      (1UL << 0)
 #define RCC_AHB4ENR_GPIOAEN     (1UL << 0)
 #define RCC_APB2ENR_USART1EN    (1UL << 4)
+#define RCC_APB4ENR_SYSCFGEN    (1UL << 1)
+
+/* ----------------------------------------------------------------------------
+ * SYSCFG Registers (0x58000400) — Rev V Overdrive VOS0 (480 MHz)
+ * ---------------------------------------------------------------------------- */
+typedef struct {
+    uint32_t      RESERVED0[11]; /* 0x00 .. 0x28 */
+    __IO uint32_t PWRCR;         /* 0x2C: Power Control Register (ODEN bit 0) */
+} SYSCFG_TypeDef;
+
+#define SYSCFG                  ((SYSCFG_TypeDef *)SYSCFG_BASE)
+#define SYSCFG_PWRCR_ODEN       (1UL << 0)
 
 /* ----------------------------------------------------------------------------
  * GPIO Registers (0x58020000)
@@ -166,9 +189,111 @@ typedef struct {
 #define USART_CR1_RE        (1UL << 2)  /* Receiver Enable             */
 #define USART_CR1_TE        (1UL << 3)  /* Transmitter Enable          */
 
+#define USART_CR3_DMAR      (1UL << 6)  /* DMA Enable Receiver         */
+#define USART_CR3_DMAT      (1UL << 7)  /* DMA Enable Transmitter      */
+
 #define USART_ISR_RXNE      (1UL << 5)  /* Read data register not empty */
 #define USART_ISR_TC        (1UL << 6)  /* Transmission complete        */
 #define USART_ISR_TXE       (1UL << 7)  /* Transmit data reg empty      */
+
+/* ----------------------------------------------------------------------------
+ * DMA1 & DMAMUX1 Registers (0x40020000 / 0x40020800)
+ * ---------------------------------------------------------------------------- */
+typedef struct {
+    __IO uint32_t CR;       /* +0x00: Configuration register */
+    __IO uint32_t NDTR;     /* +0x04: Number of data items   */
+    __IO uint32_t PAR;      /* +0x08: Peripheral address     */
+    __IO uint32_t M0AR;     /* +0x0C: Memory 0 address       */
+    __IO uint32_t M1AR;     /* +0x10: Memory 1 address       */
+    __IO uint32_t FCR;      /* +0x14: FIFO control           */
+} DMA_Stream_TypeDef;
+
+typedef struct {
+    __IO uint32_t LISR;     /* 0x00 */
+    __IO uint32_t HISR;     /* 0x04 */
+    __IO uint32_t LIFCR;    /* 0x08 */
+    __IO uint32_t HIFCR;    /* 0x0C */
+    DMA_Stream_TypeDef STREAM[8]; /* 0x10 .. 0xCC */
+} DMA_TypeDef;
+
+typedef struct {
+    __IO uint32_t CCR[16];  /* 0x00 .. 0x3C: Channel mux config */
+} DMAMUX_TypeDef;
+
+#define DMA1                    ((DMA_TypeDef *)DMA1_BASE)
+#define DMAMUX1                 ((DMAMUX_TypeDef *)DMAMUX1_BASE)
+
+#define DMA_SxCR_EN             (1UL << 0)
+#define DMA_SxCR_TCIE           (1UL << 4)
+#define DMA_SxCR_DIR_P2M        (0UL << 6)
+#define DMA_SxCR_DIR_M2P        (1UL << 6)
+#define DMA_SxCR_CIRC           (1UL << 8)
+#define DMA_SxCR_MINC           (1UL << 10)
+
+#define DMAMUX1_REQ_USART1_RX   (41UL)
+#define DMAMUX1_REQ_USART1_TX   (42UL)
+
+/* NVIC Interrupt Set-Enable Registers */
+#define NVIC_ISER               ((volatile uint32_t *)0xE000E100UL)
+#define NVIC_IRQ_DMA1_STREAM0   (11U)
+
+/* ----------------------------------------------------------------------------
+ * DMA2D Chrom-ART Hardware 2D Accelerator (0x52001000)
+ * ---------------------------------------------------------------------------- */
+typedef struct {
+    __IO uint32_t CR;       /* 0x00: Control */
+    __IO uint32_t ISR;      /* 0x04: Interrupt Status */
+    __IO uint32_t IFCR;     /* 0x08: Interrupt Flag Clear */
+    __IO uint32_t FGMAR;    /* 0x0C: Foreground Memory Address */
+    __IO uint32_t FGOR;     /* 0x10: Foreground Offset */
+    __IO uint32_t BGMAR;    /* 0x14: Background Memory Address */
+    __IO uint32_t BGOR;     /* 0x18: Background Offset */
+    __IO uint32_t FGPFCCR;  /* 0x1C: Foreground PFC Control */
+    __IO uint32_t FGCOLR;   /* 0x20: Foreground Color */
+    __IO uint32_t BGPFCCR;  /* 0x24: Background PFC Control */
+    __IO uint32_t BGCOLR;   /* 0x28: Background Color */
+    __IO uint32_t FGCMAR;   /* 0x2C: Foreground CLUT Memory Address */
+    __IO uint32_t BGCMAR;   /* 0x30: Background CLUT Memory Address */
+    __IO uint32_t OPFCCR;   /* 0x34: Output PFC Control */
+    __IO uint32_t OCOLR;    /* 0x38: Output Color */
+    __IO uint32_t OMAR;     /* 0x3C: Output Memory Address */
+    __IO uint32_t OOR;      /* 0x40: Output Offset */
+    __IO uint32_t NLR;      /* 0x44: Number of Lines (PL[29:16] | NL[15:0]) */
+} DMA2D_TypeDef;
+
+#define DMA2D                   ((DMA2D_TypeDef *)DMA2D_BASE)
+#define DMA2D_CR_START          (1UL << 0)
+#define DMA2D_CR_MODE_M2M       (0UL << 16)
+#define DMA2D_CR_MODE_R2M       (3UL << 16)
+#define DMA2D_ISR_TCIF          (1UL << 1)
+#define DMA2D_IFCR_CTCIF        (1UL << 1)
+#define DMA2D_PFCCR_RGB565      (2UL)
+
+/* ----------------------------------------------------------------------------
+ * STM32H743 Hardware JPEG Codec (0x52003000)
+ * ---------------------------------------------------------------------------- */
+typedef struct {
+    __IO uint32_t CONFR0;   /* 0x00: Codec Control (START bit 0) */
+    __IO uint32_t CONFR1;   /* 0x04: Codec Config 1 (DE/NF/COLORSPACE/NS/HDR/YSIZE) */
+    __IO uint32_t CONFR2;   /* 0x08: Codec Config 2 (NMCU) */
+    __IO uint32_t CONFR3;   /* 0x0C: Codec Config 3 (XSIZE) */
+    __IO uint32_t CONFRN[4];/* 0x10..0x1C */
+    uint32_t      RESERVED0[4];
+    __IO uint32_t CR;       /* 0x30: Control Register (JCEN bit 0) */
+    __IO uint32_t SR;       /* 0x34: Status Register */
+    __IO uint32_t CFR;      /* 0x38: Clear Flag Register */
+    uint32_t      RESERVED1;
+    __IO uint32_t DIR;      /* 0x40: Data Input FIFO */
+    __IO uint32_t DOR;      /* 0x44: Data Output FIFO */
+} JPEG_TypeDef;
+
+#define JPEG                    ((JPEG_TypeDef *)JPEG_BASE)
+#define JPEG_CONFR0_START       (1UL << 0)
+#define JPEG_CR_JCEN            (1UL << 0)
+#define JPEG_CR_IFF             (1UL << 13)
+#define JPEG_CR_OFF             (1UL << 14)
+#define JPEG_SR_COF             (1UL << 7)
+#define JPEG_SR_EOCF            (1UL << 5)
 
 /* ----------------------------------------------------------------------------
  * ARMv7-M Core SysTick Registers (0xE000E010)

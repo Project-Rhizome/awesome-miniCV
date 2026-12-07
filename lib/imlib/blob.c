@@ -1,17 +1,30 @@
 #include "imlib.h"
+#include "arm_dsp.h"
 #include "fb_alloc.h"
+#include "mem_layout.h"
 
 #include <string.h>
 
 /* ============================================================================
- * Pure C Connected-Component Blob Detector (Row-by-Row RLE + Union-Find)
+ * High-Speed Pure C Connected-Component Blob Detector (ITCM + DTCM LUTs)
  *
- * All scratch buffers (prev_runs, curr_runs, Union-Find parent table, and
- * per-label accumulators) are allocated exclusively via fb_alloc() inside an
- * fb_alloc_mark() frame and guaranteed freed via fb_alloc_free_till_mark().
+ * Optimizations:
+ *   1. Precompiles up to 16 RGB565/Grayscale thresholds into zero-wait-state
+ *      DTCM bitmask LUTs (r_lut[32] 64B + g_lut[64] 128B + b_lut[32] 64B,
+ *      gray_lut[256] 512B). Per-pixel classification is 3 loads + 2 ANDs.
+ *   2. 32-bit wide AXI reads (2 RGB565 or 4 Grayscale pixels per LDR).
+ *   3. Single-pass state machine classifies every pixel ONCE (zero re-classify).
+ *   4. Placed in zero-wait-state 480 MHz ITCM (.itcm_code).
+ *   5. All scratch RLE/Union-Find tables live exclusively in fb_alloc().
  * ============================================================================ */
 
 #define IMLIB_MAX_LABELS    (512U)
+
+/* Zero-wait-state DTCM threshold lookup tables */
+MEM_SECTION_DTCM_HOT static uint16_t s_r_lut[32];      /*  64 B */
+MEM_SECTION_DTCM_HOT static uint16_t s_g_lut[64];      /* 128 B */
+MEM_SECTION_DTCM_HOT static uint16_t s_b_lut[32];      /*  64 B */
+MEM_SECTION_DTCM_HOT static uint16_t s_gray_lut[256];  /* 512 B */
 
 typedef struct {
     uint16_t x0;
@@ -32,44 +45,73 @@ typedef struct {
     uint32_t sum_y;
 } blob_acc_t;
 
-static inline uint16_t classify_gray(
-    uint8_t gray,
-    const imlib_threshold_t *thresholds,
-    size_t num_thresholds
-) {
-    uint16_t mask = 0U;
-    for (size_t t = 0U; t < num_thresholds; ++t) {
-        if (gray >= thresholds[t].min0 && gray <= thresholds[t].max0) {
-            mask |= (uint16_t)(1U << t);
-        }
-    }
-    return mask;
-}
+static void build_rgb565_luts(const imlib_threshold_t *thresholds, size_t num_thresholds) {
+    memset(s_r_lut, 0, sizeof(s_r_lut));
+    memset(s_g_lut, 0, sizeof(s_g_lut));
+    memset(s_b_lut, 0, sizeof(s_b_lut));
 
-static inline uint16_t classify_rgb565(
-    uint16_t px,
-    const imlib_threshold_t *thresholds,
-    size_t num_thresholds
-) {
-    /* Expand 5-6-5 bits to full 0..255 RGB channels */
-    uint8_t r5 = (uint8_t)((px >> 11) & 0x1FU);
-    uint8_t g6 = (uint8_t)((px >> 5)  & 0x3FU);
-    uint8_t b5 = (uint8_t)(px & 0x1FU);
-
-    uint8_t r = (uint8_t)((r5 << 3) | (r5 >> 2));
-    uint8_t g = (uint8_t)((g6 << 2) | (g6 >> 4));
-    uint8_t b = (uint8_t)((b5 << 3) | (b5 >> 2));
-
-    uint16_t mask = 0U;
     for (size_t t = 0U; t < num_thresholds; ++t) {
         const imlib_threshold_t *th = &thresholds[t];
-        if (r >= th->min0 && r <= th->max0 &&
-            g >= th->min1 && g <= th->max1 &&
-            b >= th->min2 && b <= th->max2) {
-            mask |= (uint16_t)(1U << t);
+        const uint16_t bit = (uint16_t)(1U << t);
+
+        for (uint32_t r5 = 0U; r5 < 32U; ++r5) {
+            uint8_t r8 = (uint8_t)((r5 << 3) | (r5 >> 2));
+            if (r8 >= th->min0 && r8 <= th->max0) {
+                s_r_lut[r5] |= bit;
+            }
+        }
+        for (uint32_t g6 = 0U; g6 < 64U; ++g6) {
+            uint8_t g8 = (uint8_t)((g6 << 2) | (g6 >> 4));
+            if (g8 >= th->min1 && g8 <= th->max1) {
+                s_g_lut[g6] |= bit;
+            }
+        }
+        for (uint32_t b5 = 0U; b5 < 32U; ++b5) {
+            uint8_t b8 = (uint8_t)((b5 << 3) | (b5 >> 2));
+            if (b8 >= th->min2 && b8 <= th->max2) {
+                s_b_lut[b5] |= bit;
+            }
         }
     }
-    return mask;
+}
+
+static void build_gray_lut(const imlib_threshold_t *thresholds, size_t num_thresholds) {
+    memset(s_gray_lut, 0, sizeof(s_gray_lut));
+    for (size_t t = 0U; t < num_thresholds; ++t) {
+        const imlib_threshold_t *th = &thresholds[t];
+        const uint16_t bit = (uint16_t)(1U << t);
+        for (uint32_t v = th->min0; v <= th->max0; ++v) {
+            s_gray_lut[v] |= bit;
+        }
+    }
+}
+
+static inline uint16_t classify_rgb565_lut(uint16_t px) {
+    return (uint16_t)(s_r_lut[px >> 11] & s_g_lut[(px >> 5) & 0x3FU] & s_b_lut[px & 0x1FU]);
+}
+
+static inline void push_run_pixel(
+    uint32_t x,
+    uint16_t code,
+    uint16_t *active_code,
+    uint32_t *run_x0,
+    rle_run_t *curr_runs,
+    size_t *curr_count,
+    size_t max_row_runs
+) {
+    uint16_t cur = *active_code;
+    if (code == cur) {
+        return;
+    }
+    if (cur != 0U && *curr_count < max_row_runs) {
+        size_t idx = (*curr_count)++;
+        curr_runs[idx].x0    = (uint16_t)(*run_x0);
+        curr_runs[idx].x1    = (uint16_t)(x - 1U);
+        curr_runs[idx].code  = cur;
+        curr_runs[idx].label = 0U;
+    }
+    *active_code = code;
+    *run_x0      = x;
 }
 
 static uint16_t uf_find(uint16_t *parent, uint16_t x) {
@@ -77,7 +119,6 @@ static uint16_t uf_find(uint16_t *parent, uint16_t x) {
     while (parent[root] != root) {
         root = parent[root];
     }
-    /* Path compression */
     while (parent[x] != root) {
         uint16_t next = parent[x];
         parent[x] = root;
@@ -92,7 +133,6 @@ static uint16_t uf_union(uint16_t *parent, uint16_t a, uint16_t b) {
     if (ra == rb) {
         return ra;
     }
-    /* Always keep the smaller label as canonical root */
     if (ra < rb) {
         parent[rb] = ra;
         return ra;
@@ -129,7 +169,7 @@ static void sort_blobs_by_yx(imlib_blob_t *blobs, size_t count) {
     }
 }
 
-int imlib_find_blobs_roi(
+MEM_SECTION_ITCM int imlib_find_blobs_roi(
     const image_t           *img,
     const imlib_threshold_t *thresholds,
     size_t                   num_thresholds,
@@ -163,7 +203,14 @@ int imlib_find_blobs_roi(
         return IMLIB_ERR_INVALID;
     }
 
-    const uint32_t stride = img->w;
+    /* Precompile threshold bitmask LUTs once in zero-wait DTCM */
+    if (img->pixfmt == PIXFORMAT_GRAYSCALE) {
+        build_gray_lut(thresholds, num_thresholds);
+    } else {
+        build_rgb565_luts(thresholds, num_thresholds);
+    }
+
+    const uint32_t stride  = img->w;
     const uint32_t x_begin = r.x;
     const uint32_t x_end   = (uint32_t)r.x + (uint32_t)r.w;
     const uint32_t y_begin = r.y;
@@ -177,7 +224,6 @@ int imlib_find_blobs_roi(
         return IMLIB_ERR_NOMEM;
     }
 
-    /* Allocate ALL temporary tables exclusively from AXI SRAM fb_alloc stack */
     rle_run_t  *prev_runs = (rle_run_t  *)fb_alloc(max_row_runs * sizeof(rle_run_t));
     rle_run_t  *curr_runs = (rle_run_t  *)fb_alloc(max_row_runs * sizeof(rle_run_t));
     uint16_t   *parent    = (uint16_t   *)fb_alloc(IMLIB_MAX_LABELS * sizeof(uint16_t));
@@ -194,60 +240,67 @@ int imlib_find_blobs_roi(
     }
 
     parent[0] = 0U;
-    uint16_t next_label    = 1U;
-    size_t   prev_count    = 0U;
-    uint32_t runs_total    = 0U;
+    uint16_t next_label = 1U;
+    size_t   prev_count = 0U;
+    uint32_t runs_total = 0U;
 
-    /* Single-pass row-by-row RLE extraction + 4-connected Union-Find labeling */
     for (uint32_t y = y_begin; y < y_end; ++y) {
-        size_t curr_count = 0U;
+        size_t   curr_count  = 0U;
+        uint16_t active_code = 0U;
+        uint32_t run_x0      = x_begin;
 
         if (img->pixfmt == PIXFORMAT_GRAYSCALE) {
             const uint8_t *row = &img->data[y * stride];
             uint32_t x = x_begin;
-            while (x < x_end) {
-                uint16_t code = classify_gray(row[x], thresholds, num_thresholds);
-                if (code == 0U) {
-                    x++;
+
+            /* 32-bit wide bus reads: 4 grayscale pixels per AXI load */
+            for (; (x + 4U) <= x_end; x += 4U) {
+                uint32_t quad = load_u32_unaligned(&row[x]);
+                uint16_t c0 = s_gray_lut[quad & 0xFFU];
+                uint16_t c1 = s_gray_lut[(quad >> 8) & 0xFFU];
+                uint16_t c2 = s_gray_lut[(quad >> 16) & 0xFFU];
+                uint16_t c3 = s_gray_lut[quad >> 24];
+
+                /* Fast path: all 4 pixels background while inactive */
+                if ((c0 | c1 | c2 | c3 | active_code) == 0U) {
                     continue;
                 }
-                uint32_t x0 = x;
-                while ((x + 1U) < x_end &&
-                       classify_gray(row[x + 1U], thresholds, num_thresholds) == code) {
-                    x++;
-                }
-                if (curr_count < max_row_runs) {
-                    curr_runs[curr_count].x0    = (uint16_t)x0;
-                    curr_runs[curr_count].x1    = (uint16_t)x;
-                    curr_runs[curr_count].code  = code;
-                    curr_runs[curr_count].label = 0U;
-                    curr_count++;
-                }
-                x++;
+                push_run_pixel(x + 0U, c0, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                push_run_pixel(x + 1U, c1, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                push_run_pixel(x + 2U, c2, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                push_run_pixel(x + 3U, c3, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+            }
+            for (; x < x_end; ++x) {
+                push_run_pixel(x, s_gray_lut[row[x]], &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
             }
         } else {
             const uint16_t *row = &((const uint16_t *)img->data)[y * stride];
             uint32_t x = x_begin;
-            while (x < x_end) {
-                uint16_t code = classify_rgb565(row[x], thresholds, num_thresholds);
-                if (code == 0U) {
-                    x++;
+
+            /* 32-bit wide bus reads: 2 RGB565 pixels per AXI load */
+            for (; (x + 2U) <= x_end; x += 2U) {
+                uint32_t pair = load_u32_unaligned(&row[x]);
+                uint16_t c0 = classify_rgb565_lut((uint16_t)(pair & 0xFFFFU));
+                uint16_t c1 = classify_rgb565_lut((uint16_t)(pair >> 16));
+
+                if ((c0 | c1 | active_code) == 0U) {
                     continue;
                 }
-                uint32_t x0 = x;
-                while ((x + 1U) < x_end &&
-                       classify_rgb565(row[x + 1U], thresholds, num_thresholds) == code) {
-                    x++;
-                }
-                if (curr_count < max_row_runs) {
-                    curr_runs[curr_count].x0    = (uint16_t)x0;
-                    curr_runs[curr_count].x1    = (uint16_t)x;
-                    curr_runs[curr_count].code  = code;
-                    curr_runs[curr_count].label = 0U;
-                    curr_count++;
-                }
-                x++;
+                push_run_pixel(x + 0U, c0, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                push_run_pixel(x + 1U, c1, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
             }
+            if (x < x_end) {
+                push_run_pixel(x, classify_rgb565_lut(row[x]), &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+            }
+        }
+
+        /* Close trailing active run at row end */
+        if (active_code != 0U && curr_count < max_row_runs) {
+            curr_runs[curr_count].x0    = (uint16_t)run_x0;
+            curr_runs[curr_count].x1    = (uint16_t)(x_end - 1U);
+            curr_runs[curr_count].code  = active_code;
+            curr_runs[curr_count].label = 0U;
+            curr_count++;
         }
 
         runs_total += (uint32_t)curr_count;
@@ -309,14 +362,13 @@ int imlib_find_blobs_roi(
             }
         }
 
-        /* Swap row buffers */
         rle_run_t *tmp = prev_runs;
         prev_runs      = curr_runs;
         curr_runs      = tmp;
         prev_count     = curr_count;
     }
 
-    /* Collapse merged Union-Find equivalence classes into their canonical roots */
+    /* Collapse merged Union-Find equivalence classes */
     for (uint16_t lbl = 1U; lbl < next_label; ++lbl) {
         uint16_t root = uf_find(parent, lbl);
         if (root != lbl && acc[lbl].pixels > 0U) {
@@ -325,7 +377,6 @@ int imlib_find_blobs_roi(
         }
     }
 
-    /* Filter qualifying connected components into caller output buffer */
     size_t found = 0U;
     for (uint16_t lbl = 1U; lbl < next_label; ++lbl) {
         const blob_acc_t *a = &acc[lbl];
@@ -352,7 +403,6 @@ int imlib_find_blobs_roi(
     sort_blobs_by_yx(out_blobs, found);
     *out_count = found;
 
-    /* Snapshot peak fb_alloc usage right before rolling back the mark */
     size_t peak_used = fb_alloc_get_peak_used();
     fb_alloc_free_till_mark();
     size_t used_after = fb_alloc_get_used();

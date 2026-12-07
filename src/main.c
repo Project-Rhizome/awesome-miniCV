@@ -18,6 +18,7 @@ MEM_SECTION_DTCM_HOT static uint32_t s_dtcm_hot_sentinel[8];
 
 extern int test_memory(void);
 extern int run_step3_imlib_and_protocol_test(void);
+extern void run_imlib_benchmarks(void);
 
 static const char k_step4_and_step5_boot_script[] =
     "import gc\n"
@@ -115,6 +116,7 @@ static void print_memory_map(void) {
     print_region("D3_SRAM",  __d3_sram_start__,  __d3_sram_end__,  "Reserved: BDMA / low-power");
 
     printf("\n=== Linker Section Layout (Start - End Inclusive) ===\n");
+    print_region(".itcm_code",       __itcm_code_start__,    __itcm_code_end__,      "[ITCM]     Hot CV kernels + MPY VM");
     print_region(".isr_vector",      __vector_start__,       __vector_end__,         "[FLASH]    Cortex-M7 vector table");
     print_region(".text",            __text_start__,         __text_end__,           "[FLASH]    Executable code");
     print_region(".rodata",          __rodata_start__,       __rodata_end__,         "[FLASH]    Read-only constants");
@@ -293,6 +295,9 @@ int main(void) {
 
     /* Step 3: Pure C imlib blob detection + binary UART protocol test */
     (void)run_step3_imlib_and_protocol_test();
+
+    /* Quantitative DWT CYCCNT performance benchmark */
+    run_imlib_benchmarks();
 
     /* Step 4 & 5: Embedded MicroPython VM (128 KB D2 GC Heap) + bindings */
     printf("\n=== Step4 & Step5 MicroPython Embedded Vision Binding ===\n");

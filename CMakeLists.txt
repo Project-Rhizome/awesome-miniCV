@@ -27,6 +27,7 @@ elseif(TARGET_BACKEND_UPPER STREQUAL "STM32H7_HW")
     set(PORT_SOURCES
         ports/stm32h7/board_stm32h7.c
         ports/stm32h7/stm32_csi.c
+        ports/stm32h7/hw_accel.c
     )
     message(STATUS "[minorCV] Backend: STM32H7_HW (macro TARGET_STM32H7_HW=1)")
 else()
@@ -43,6 +44,7 @@ if(ENABLE_SELF_TESTS)
     set(SELFTEST_SOURCES
         src/test_memory.c
         src/test_imlib.c
+        src/bench_imlib.c
     )
     message(STATUS "[minorCV] Self-Tests: ON (Step0-Step5 auto-verification enabled)")
 else()
@@ -214,8 +216,17 @@ target_compile_options(${ELF_TARGET} PRIVATE
     -fdata-sections
     -fno-common
     $<$<CONFIG:Debug>:-O0 -g3>
-    $<$<CONFIG:Release>:-O2 -g>
+    $<$<CONFIG:Release>:-O2 -g -flto=auto>
     $<$<CONFIG:RelWithDebInfo>:-O2 -g3>
+)
+
+# Always optimize pure-C vision kernels aggressively (-O3 -funroll-loops) even in Debug builds
+set_source_files_properties(
+    lib/imlib/blob.c
+    lib/imlib/stats.c
+    lib/imlib/filter.c
+    lib/imlib/draw.c
+    PROPERTIES COMPILE_OPTIONS "-O3;-funroll-loops"
 )
 
 set(LINKER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/stm32h743.ld")
@@ -225,6 +236,7 @@ set_target_properties(${ELF_TARGET} PROPERTIES
 
 target_link_options(${ELF_TARGET} PRIVATE
     ${MCU_FLAGS}
+    $<$<CONFIG:Release>:-flto=auto>
     -T${LINKER_SCRIPT}
     --specs=nano.specs
     -Wl,--gc-sections

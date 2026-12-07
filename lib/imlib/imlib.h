@@ -108,15 +108,16 @@ static inline int imlib_clamp_roi(const image_t *img, const imlib_roi_t *roi, im
     return IMLIB_OK;
 }
 
-/* Convert RGB565 pixel to 8-bit ITU-R BT.601 luminance */
+/* 128-byte zero-wait-state DTCM RGB565-to-Luma LUT (defined in lib/imlib/stats.c) */
+extern uint8_t g_imlib_r_luma_lut[32];
+extern uint8_t g_imlib_g_luma_lut[64];
+extern uint8_t g_imlib_b_luma_lut[32];
+
+/* Convert RGB565 pixel to 8-bit ITU-R BT.601 luminance via 3 DTCM LUT reads */
 static inline uint8_t imlib_rgb565_to_luma(uint16_t px) {
-    uint8_t r5 = (uint8_t)((px >> 11) & 0x1FU);
-    uint8_t g6 = (uint8_t)((px >> 5)  & 0x3FU);
-    uint8_t b5 = (uint8_t)(px & 0x1FU);
-    uint32_t r = (uint32_t)((r5 << 3) | (r5 >> 2));
-    uint32_t g = (uint32_t)((g6 << 2) | (g6 >> 4));
-    uint32_t b = (uint32_t)((b5 << 3) | (b5 >> 2));
-    return (uint8_t)((r * 77U + g * 150U + b * 29U) >> 8);
+    return (uint8_t)(g_imlib_r_luma_lut[px >> 11] +
+                     g_imlib_g_luma_lut[(px >> 5) & 0x3FU] +
+                     g_imlib_b_luma_lut[px & 0x1FU]);
 }
 
 /* Single-pass RLE + Union-Find threshold segmentation & connected-component
@@ -176,11 +177,18 @@ int imlib_morph_3x3(
     const imlib_roi_t *roi
 );
 
-/* 3x3 Sobel gradient magnitude edge detector via fb_alloc scratch */
+/* 3x3 Sobel gradient magnitude edge detector via 3-row sliding buffer */
 int imlib_sobel_edges(
     image_t           *img,
     uint8_t            edge_threshold,
     const imlib_roi_t *roi
+);
+
+/* SIMD-accelerated grayscale frame difference (|a - b| via USUB8/SEL & USAD8) */
+int imlib_frame_diff_gray(
+    image_t       *dst_and_a,
+    const image_t *b,
+    uint32_t      *out_sad
 );
 
 /* Drawing primitives (for bounding-box / centroid overlay annotation) */

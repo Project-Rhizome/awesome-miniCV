@@ -22,7 +22,9 @@ extern uint8_t __d2_sram_end__[];
 extern uint8_t __d3_sram_start__[];
 extern uint8_t __d3_sram_end__[];
 
-/* FLASH sub-sections */
+/* ITCM & FLASH sub-sections */
+extern uint8_t __itcm_code_start__[];
+extern uint8_t __itcm_code_end__[];
 extern uint8_t __vector_start__[];
 extern uint8_t __vector_end__[];
 extern uint8_t __text_start__[];
@@ -61,6 +63,7 @@ extern uint8_t __d3_used_start__[];
 extern uint8_t __d3_used_end__[];
 
 /* Explicit placement attributes enforcing the STM32H743 memory iron law */
+#define MEM_SECTION_ITCM        __attribute__((section(".itcm_code"), noinline))
 #define MEM_SECTION_DTCM_HOT    __attribute__((section(".dtcm_hot"), aligned(32)))
 #define MEM_SECTION_FB          __attribute__((section(".fb_memory"), aligned(32)))
 #define MEM_SECTION_AXI_RSVD    __attribute__((section(".axi_sram_reserved"), aligned(32)))

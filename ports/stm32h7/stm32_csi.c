@@ -3,6 +3,7 @@
 #endif
 
 #include "omv_csi.h"
+#include "cortex_m7_cache.h"
 
 #include <stddef.h>
 

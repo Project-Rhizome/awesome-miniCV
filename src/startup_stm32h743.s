@@ -12,6 +12,9 @@
     .global Default_Handler
 
     .extern _estack
+    .extern _siitcm
+    .extern _sitcm
+    .extern _eitcm
     .extern _sidata
     .extern _sdata
     .extern _edata
@@ -45,6 +48,20 @@ Reset_Handler:
     ldr     r1, [r0]
     orr     r1, r1, #(0xF << 20)
     str     r1, [r0]
+    dsb
+    isb
+
+    /* 4b. Copy .itcm_code from FLASH (_siitcm) to ITCM (_sitcm .. _eitcm) */
+    ldr     r0, =_sitcm
+    ldr     r1, =_eitcm
+    ldr     r2, =_siitcm
+10:
+    cmp     r0, r1
+    bhs     11f
+    ldr     r3, [r2], #4
+    str     r3, [r0], #4
+    b       10b
+11:
     dsb
     isb
 
@@ -113,6 +130,7 @@ Default_Handler:
     WEAK_IRQ DebugMon_Handler
     WEAK_IRQ PendSV_Handler
     WEAK_IRQ SysTick_Handler
+    WEAK_IRQ DMA1_Stream0_IRQHandler
 
 /* ----------------------------------------------------------------------------
  * STM32H743 Vector Table (placed at 0x08000000)
@@ -139,7 +157,11 @@ g_pfnVectors:
     .word SysTick_Handler       /* 15: SysTick                               */
 
     /* STM32H743 External Interrupts (IRQ 0..149 -> 150 vectors) */
-    .rept 150
+    .rept 11
+    .word Default_Handler
+    .endr
+    .word DMA1_Stream0_IRQHandler   /* IRQ 11: DMA1 Stream0 (USART1 TX DMA) */
+    .rept 138
     .word Default_Handler
     .endr
 

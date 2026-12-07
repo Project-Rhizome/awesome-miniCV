@@ -62,6 +62,25 @@ SECTIONS
         __vector_end__ = .;
     } > FLASH
 
+    /* ------------------------------------------------------------------------
+     * 1b. ITCM (0x00000000, 64 KB): Zero-wait-state hot CV kernels & MPY VM
+     *     Stored in FLASH (LMA) and copied to ITCM (VMA) by Reset_Handler.
+     * ------------------------------------------------------------------------ */
+    _siitcm = LOADADDR(.itcm_code);
+
+    .itcm_code :
+    {
+        . = ALIGN(4);
+        _sitcm = .;
+        __itcm_code_start__ = .;
+        *(.itcm_code)
+        *(.itcm_code*)
+        *libmicropython_core.a:vm.c.obj(.text.mp_execute_bytecode*)
+        . = ALIGN(4);
+        _eitcm = .;
+        __itcm_code_end__ = .;
+    } > ITCM AT > FLASH
+
     .text :
     {
         . = ALIGN(4);

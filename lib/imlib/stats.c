@@ -1,16 +1,42 @@
 #include "imlib.h"
+#include "arm_dsp.h"
 #include "fb_alloc.h"
+#include "mem_layout.h"
 
 #include <string.h>
 
 /* ============================================================================
- * Pure C Histogram Statistics & Otsu Optimal Auto-Threshold (lib/imlib/stats.c)
+ * 128-Byte Zero-Wait-State DTCM RGB565-to-Luma LUT (.data lives in DTCM)
  *
- * Uses fb_alloc_mark() / fb_alloc0() for the 256-bin histogram (1024 B) and
- * frees it completely via fb_alloc_free_till_mark() before returning.
+ * Precomputed ITU-R BT.601 weights:
+ *   R: round((r5 * 255 / 31) * 77 / 256)   -> [0..76]  (32 bytes)
+ *   G: round((g6 * 255 / 63) * 150 / 256)  -> [0..149] (64 bytes)
+ *   B: round((b5 * 255 / 31) * 29 / 256)   -> [0..29]  (32 bytes)
+ *   Max sum = 76 + 149 + 29 = 254 (never overflows uint8_t!)
  * ============================================================================ */
 
-int imlib_get_statistics(
+__attribute__((aligned(32))) uint8_t g_imlib_r_luma_lut[32] = {
+     0,  2,  5,  7, 10, 12, 15, 17, 20, 22, 25, 27, 30, 32, 35, 37,
+    40, 42, 45, 47, 50, 52, 55, 57, 60, 62, 65, 67, 70, 72, 75, 76,
+};
+
+__attribute__((aligned(32))) uint8_t g_imlib_g_luma_lut[64] = {
+      0,   2,   5,   7,   9,  12,  14,  17,  19,  21,  24,  26,  28,  31,  33,  36,
+     38,  40,  43,  45,  47,  50,  52,  54,  57,  59,  62,  64,  66,  69,  71,  73,
+     76,  78,  81,  83,  85,  88,  90,  92,  95,  97, 100, 102, 104, 107, 109, 111,
+    114, 116, 118, 121, 123, 126, 128, 130, 133, 135, 137, 140, 142, 145, 147, 149,
+};
+
+__attribute__((aligned(32))) uint8_t g_imlib_b_luma_lut[32] = {
+     0,  1,  2,  3,  4,  5,  6,  7,  7,  8,  9, 10, 11, 12, 13, 14,
+    15, 16, 17, 18, 19, 20, 21, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+};
+
+/* ============================================================================
+ * Histogram Statistics & Otsu Auto-Threshold (ITCM + 32-bit Wide Reads + DTCM LUT)
+ * ============================================================================ */
+
+MEM_SECTION_ITCM int imlib_get_statistics(
     const image_t      *img,
     const imlib_roi_t  *roi,
     imlib_statistics_t *out_stats
@@ -37,28 +63,41 @@ int imlib_get_statistics(
         return IMLIB_ERR_NOMEM;
     }
 
-    const uint32_t stride  = img->w;
-    const uint32_t x_end   = (uint32_t)r.x + (uint32_t)r.w;
-    const uint32_t y_end   = (uint32_t)r.y + (uint32_t)r.h;
-    const uint32_t total   = (uint32_t)r.w * (uint32_t)r.h;
+    const uint32_t stride = img->w;
+    const uint32_t x_end  = (uint32_t)r.x + (uint32_t)r.w;
+    const uint32_t y_end  = (uint32_t)r.y + (uint32_t)r.h;
+    const uint32_t total  = (uint32_t)r.w * (uint32_t)r.h;
 
     if (img->pixfmt == PIXFORMAT_GRAYSCALE) {
         for (uint32_t y = r.y; y < y_end; ++y) {
             const uint8_t *row = &img->data[y * stride];
-            for (uint32_t x = r.x; x < x_end; ++x) {
+            uint32_t x = r.x;
+            for (; (x + 4U) <= x_end; x += 4U) {
+                uint32_t quad = load_u32_unaligned(&row[x]);
+                hist[quad & 0xFFU]++;
+                hist[(quad >> 8) & 0xFFU]++;
+                hist[(quad >> 16) & 0xFFU]++;
+                hist[quad >> 24]++;
+            }
+            for (; x < x_end; ++x) {
                 hist[row[x]]++;
             }
         }
     } else {
         for (uint32_t y = r.y; y < y_end; ++y) {
             const uint16_t *row = &((const uint16_t *)img->data)[y * stride];
-            for (uint32_t x = r.x; x < x_end; ++x) {
+            uint32_t x = r.x;
+            for (; (x + 2U) <= x_end; x += 2U) {
+                uint32_t pair = load_u32_unaligned(&row[x]);
+                hist[imlib_rgb565_to_luma((uint16_t)(pair & 0xFFFFU))]++;
+                hist[imlib_rgb565_to_luma((uint16_t)(pair >> 16))]++;
+            }
+            if (x < x_end) {
                 hist[imlib_rgb565_to_luma(row[x])]++;
             }
         }
     }
 
-    /* Basic summary: min, max, weighted sum, quartiles (25%, 50%, 75%) */
     uint8_t  min_v  = 255U;
     uint8_t  max_v  = 0U;
     uint64_t sum_v  = 0U;
@@ -85,8 +124,6 @@ int imlib_get_statistics(
         }
     }
 
-    /* Otsu inter-class variance maximization (exact 64-bit integer arithmetic:
-     * maximize (wB * sum_total - sumB * total)^2 / (wB * wF) using float FPU) */
     uint32_t wB        = 0U;
     uint64_t sumB      = 0U;
     float    best_var  = -1.0f;
