@@ -1,4 +1,5 @@
 #include "imlib.h"
+#include "imlib_dtcm.h"
 #include "arm_dsp.h"
 #include "fb_alloc.h"
 #include "mem_layout.h"
@@ -203,11 +204,22 @@ MEM_SECTION_ITCM int imlib_find_blobs_roi(
         return IMLIB_ERR_INVALID;
     }
 
-    /* Precompile threshold bitmask LUTs once in zero-wait DTCM */
-    if (img->pixfmt == PIXFORMAT_GRAYSCALE) {
-        build_gray_lut(thresholds, num_thresholds);
+    /* Precompile threshold LUTs in zero-wait DTCM:
+     *   - <= 8 thresholds: 1-cycle 64 KB direct-mapped RGB565 LUT (or 256 B Gray LUT)
+     *   - 9..16 thresholds: 16-bit 3-table fallback */
+    const uint8_t *direct_lut = NULL;
+    if (num_thresholds <= IMLIB_DIRECT_MAX_THRESH) {
+        if (img->pixfmt == PIXFORMAT_GRAYSCALE) {
+            direct_lut = imlib_prepare_gray_lut8(thresholds, num_thresholds);
+        } else {
+            direct_lut = imlib_prepare_rgb565_lut8(thresholds, num_thresholds);
+        }
     } else {
-        build_rgb565_luts(thresholds, num_thresholds);
+        if (img->pixfmt == PIXFORMAT_GRAYSCALE) {
+            build_gray_lut(thresholds, num_thresholds);
+        } else {
+            build_rgb565_luts(thresholds, num_thresholds);
+        }
     }
 
     const uint32_t stride  = img->w;
@@ -253,44 +265,90 @@ MEM_SECTION_ITCM int imlib_find_blobs_roi(
             const uint8_t *row = &img->data[y * stride];
             uint32_t x = x_begin;
 
-            /* 32-bit wide bus reads: 4 grayscale pixels per AXI load */
-            for (; (x + 4U) <= x_end; x += 4U) {
-                uint32_t quad = load_u32_unaligned(&row[x]);
-                uint16_t c0 = s_gray_lut[quad & 0xFFU];
-                uint16_t c1 = s_gray_lut[(quad >> 8) & 0xFFU];
-                uint16_t c2 = s_gray_lut[(quad >> 16) & 0xFFU];
-                uint16_t c3 = s_gray_lut[quad >> 24];
+            if (direct_lut != NULL) {
+                /* 32-bit wide bus reads + 1-cycle DTCM LUT + 4-px uniform run/bg skip */
+                for (; (x + 4U) <= x_end; x += 4U) {
+                    uint32_t quad = load_u32_unaligned(&row[x]);
+                    uint16_t c0 = direct_lut[quad & 0xFFU];
+                    uint16_t c1 = direct_lut[(quad >> 8) & 0xFFU];
+                    uint16_t c2 = direct_lut[(quad >> 16) & 0xFFU];
+                    uint16_t c3 = direct_lut[quad >> 24];
 
-                /* Fast path: all 4 pixels background while inactive */
-                if ((c0 | c1 | c2 | c3 | active_code) == 0U) {
-                    continue;
+                    /* Skip BOTH 4-px background AND 4-px uniform foreground interiors in 1 branch! */
+                    if (((c0 ^ active_code) | (c1 ^ active_code) |
+                         (c2 ^ active_code) | (c3 ^ active_code)) == 0U) {
+                        continue;
+                    }
+                    push_run_pixel(x + 0U, c0, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                    push_run_pixel(x + 1U, c1, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                    push_run_pixel(x + 2U, c2, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                    push_run_pixel(x + 3U, c3, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
                 }
-                push_run_pixel(x + 0U, c0, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
-                push_run_pixel(x + 1U, c1, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
-                push_run_pixel(x + 2U, c2, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
-                push_run_pixel(x + 3U, c3, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
-            }
-            for (; x < x_end; ++x) {
-                push_run_pixel(x, s_gray_lut[row[x]], &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                for (; x < x_end; ++x) {
+                    push_run_pixel(x, direct_lut[row[x]], &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                }
+            } else {
+                for (; (x + 4U) <= x_end; x += 4U) {
+                    uint32_t quad = load_u32_unaligned(&row[x]);
+                    uint16_t c0 = s_gray_lut[quad & 0xFFU];
+                    uint16_t c1 = s_gray_lut[(quad >> 8) & 0xFFU];
+                    uint16_t c2 = s_gray_lut[(quad >> 16) & 0xFFU];
+                    uint16_t c3 = s_gray_lut[quad >> 24];
+
+                    if (((c0 ^ active_code) | (c1 ^ active_code) |
+                         (c2 ^ active_code) | (c3 ^ active_code)) == 0U) {
+                        continue;
+                    }
+                    push_run_pixel(x + 0U, c0, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                    push_run_pixel(x + 1U, c1, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                    push_run_pixel(x + 2U, c2, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                    push_run_pixel(x + 3U, c3, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                }
+                for (; x < x_end; ++x) {
+                    push_run_pixel(x, s_gray_lut[row[x]], &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                }
             }
         } else {
             const uint16_t *row = &((const uint16_t *)img->data)[y * stride];
             uint32_t x = x_begin;
 
-            /* 32-bit wide bus reads: 2 RGB565 pixels per AXI load */
-            for (; (x + 2U) <= x_end; x += 2U) {
-                uint32_t pair = load_u32_unaligned(&row[x]);
-                uint16_t c0 = classify_rgb565_lut((uint16_t)(pair & 0xFFFFU));
-                uint16_t c1 = classify_rgb565_lut((uint16_t)(pair >> 16));
+            if (direct_lut != NULL) {
+                /* Physical-limit RGB565 path: 64-bit unrolled AXI reads + 1-cycle 64 KB DTCM LDRB */
+                for (; (x + 4U) <= x_end; x += 4U) {
+                    uint32_t p01 = load_u32_unaligned(&row[x]);
+                    uint32_t p23 = load_u32_unaligned(&row[x + 2U]);
+                    uint16_t c0 = direct_lut[p01 & 0xFFFFU];
+                    uint16_t c1 = direct_lut[p01 >> 16];
+                    uint16_t c2 = direct_lut[p23 & 0xFFFFU];
+                    uint16_t c3 = direct_lut[p23 >> 16];
 
-                if ((c0 | c1 | active_code) == 0U) {
-                    continue;
+                    if (((c0 ^ active_code) | (c1 ^ active_code) |
+                         (c2 ^ active_code) | (c3 ^ active_code)) == 0U) {
+                        continue;
+                    }
+                    push_run_pixel(x + 0U, c0, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                    push_run_pixel(x + 1U, c1, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                    push_run_pixel(x + 2U, c2, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                    push_run_pixel(x + 3U, c3, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
                 }
-                push_run_pixel(x + 0U, c0, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
-                push_run_pixel(x + 1U, c1, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
-            }
-            if (x < x_end) {
-                push_run_pixel(x, classify_rgb565_lut(row[x]), &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                for (; x < x_end; ++x) {
+                    push_run_pixel(x, direct_lut[row[x]], &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                }
+            } else {
+                for (; (x + 2U) <= x_end; x += 2U) {
+                    uint32_t pair = load_u32_unaligned(&row[x]);
+                    uint16_t c0 = classify_rgb565_lut((uint16_t)(pair & 0xFFFFU));
+                    uint16_t c1 = classify_rgb565_lut((uint16_t)(pair >> 16));
+
+                    if (((c0 ^ active_code) | (c1 ^ active_code)) == 0U) {
+                        continue;
+                    }
+                    push_run_pixel(x + 0U, c0, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                    push_run_pixel(x + 1U, c1, &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                }
+                if (x < x_end) {
+                    push_run_pixel(x, classify_rgb565_lut(row[x]), &active_code, &run_x0, curr_runs, &curr_count, max_row_runs);
+                }
             }
         }
 

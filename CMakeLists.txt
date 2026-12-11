@@ -177,6 +177,7 @@ add_executable(${ELF_TARGET}
     ${SELFTEST_SOURCES}
     common/fb_alloc.c
     common/framebuffer.c
+    lib/imlib/imlib_dtcm.c
     lib/imlib/blob.c
     lib/imlib/stats.c
     lib/imlib/filter.c
@@ -224,6 +225,7 @@ target_compile_options(${ELF_TARGET} PRIVATE
 
 # Always optimize pure-C vision kernels aggressively (-O3 -funroll-loops) even in Debug builds
 set_source_files_properties(
+    lib/imlib/imlib_dtcm.c
     lib/imlib/blob.c
     lib/imlib/stats.c
     lib/imlib/filter.c

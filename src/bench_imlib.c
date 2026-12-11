@@ -166,6 +166,12 @@ void run_imlib_benchmarks(void) {
 
             fb_alloc_reset_peak();
             t0 = dwt_cycles();
+            (void)imlib_median_3x3(&vga_gray, NULL);
+            dt = dwt_cycles() - t0;
+            print_bench_row("median_3x3 GRAY 640x480", dt, fb_alloc_get_peak_used(), fb_alloc_get_used(), sysclk);
+
+            fb_alloc_reset_peak();
+            t0 = dwt_cycles();
             (void)imlib_sobel_edges(&vga_gray, 80U, NULL);
             dt = dwt_cycles() - t0;
             print_bench_row("sobel_3x3 GRAY 640x480", dt, fb_alloc_get_peak_used(), fb_alloc_get_used(), sysclk);
