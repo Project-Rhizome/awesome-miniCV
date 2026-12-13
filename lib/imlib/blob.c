@@ -170,10 +170,11 @@ static void sort_blobs_by_yx(imlib_blob_t *blobs, size_t count) {
     }
 }
 
-MEM_SECTION_ITCM int imlib_find_blobs_roi(
+MEM_SECTION_ITCM int imlib_find_blobs_roi_ex(
     const image_t           *img,
     const imlib_threshold_t *thresholds,
     size_t                   num_thresholds,
+    imlib_color_space_t      color_space,
     uint32_t                 min_pixels,
     uint32_t                 min_area,
     const imlib_roi_t       *roi,
@@ -199,18 +200,26 @@ MEM_SECTION_ITCM int imlib_find_blobs_roi(
         return IMLIB_ERR_UNSUPPORTED;
     }
 
+    if (color_space == IMLIB_CS_LAB &&
+        (img->pixfmt != PIXFORMAT_RGB565 || num_thresholds > IMLIB_DIRECT_MAX_THRESH)) {
+        return IMLIB_ERR_INVALID;
+    }
+
     imlib_roi_t r;
     if (imlib_clamp_roi(img, roi, &r) != IMLIB_OK) {
         return IMLIB_ERR_INVALID;
     }
 
     /* Precompile threshold LUTs in zero-wait DTCM:
-     *   - <= 8 thresholds: 1-cycle 64 KB direct-mapped RGB565 LUT (or 256 B Gray LUT)
-     *   - 9..16 thresholds: 16-bit 3-table fallback */
+     *   - <= 8 thresholds: 1-cycle 64 KB direct-mapped RGB565 LUT (RGB or CIE Lab!)
+     *                      or 256 B Gray LUT
+     *   - 9..16 thresholds: 16-bit 3-table fallback (RGB/Gray) */
     const uint8_t *direct_lut = NULL;
     if (num_thresholds <= IMLIB_DIRECT_MAX_THRESH) {
         if (img->pixfmt == PIXFORMAT_GRAYSCALE) {
             direct_lut = imlib_prepare_gray_lut8(thresholds, num_thresholds);
+        } else if (color_space == IMLIB_CS_LAB) {
+            direct_lut = imlib_prepare_rgb565_lab_lut8(thresholds, num_thresholds);
         } else {
             direct_lut = imlib_prepare_rgb565_lut8(thresholds, num_thresholds);
         }
@@ -473,4 +482,23 @@ MEM_SECTION_ITCM int imlib_find_blobs_roi(
     }
 
     return IMLIB_OK;
+}
+
+int imlib_find_blobs_roi(
+    const image_t           *img,
+    const imlib_threshold_t *thresholds,
+    size_t                   num_thresholds,
+    uint32_t                 min_pixels,
+    uint32_t                 min_area,
+    const imlib_roi_t       *roi,
+    imlib_blob_t            *out_blobs,
+    size_t                   max_blobs,
+    size_t                  *out_count,
+    imlib_blob_stats_t      *out_stats
+) {
+    return imlib_find_blobs_roi_ex(
+        img, thresholds, num_thresholds, IMLIB_CS_RGB,
+        min_pixels, min_area, roi,
+        out_blobs, max_blobs, out_count, out_stats
+    );
 }

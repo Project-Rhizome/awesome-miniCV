@@ -18,6 +18,7 @@
 #define AHB3PERIPH_BASE     (0x52000000UL)
 #define AHB4PERIPH_BASE     (0x58020000UL)
 
+#define SPI2_BASE           (APB1PERIPH_BASE + 0x3800UL) /* 0x40003800 */
 #define USART3_BASE         (APB1PERIPH_BASE + 0x4800UL) /* 0x40004800 */
 #define I2C1_BASE           (APB1PERIPH_BASE + 0x5400UL) /* 0x40005400 */
 #define TIM1_BASE           (APB2PERIPH_BASE + 0x0000UL) /* 0x40010000 */
@@ -95,7 +96,14 @@ typedef struct {
     __IO uint32_t PLL2FRACR;    /* 0x3C */
     __IO uint32_t PLL3DIVR;     /* 0x40 */
     __IO uint32_t PLL3FRACR;    /* 0x44 */
-    uint32_t      RESERVED2[35];/* 0x48 .. 0xD0 */
+    uint32_t      RESERVED2;    /* 0x48 */
+    __IO uint32_t D1CCIPR;      /* 0x4C */
+    __IO uint32_t D2CCIP1R;     /* 0x50 */
+    __IO uint32_t D2CCIP2R;     /* 0x54 */
+    __IO uint32_t D3CCIPR;      /* 0x58 */
+    uint32_t      RESERVED2B[13]; /* 0x5C .. 0x8C */
+    __IO uint32_t APB1LRSTR;    /* 0x90 */
+    uint32_t      RESERVED2C[16]; /* 0x94 .. 0xD0 */
     __IO uint32_t AHB3ENR;      /* 0xD4 */
     __IO uint32_t AHB1ENR;      /* 0xD8 */
     __IO uint32_t AHB2ENR;      /* 0xDC */
@@ -149,6 +157,7 @@ typedef struct {
 #define RCC_AHB4ENR_GPIOCEN     (1UL << 2)
 #define RCC_AHB4ENR_GPIODEN     (1UL << 3)
 #define RCC_AHB4ENR_GPIOEEN     (1UL << 4)
+#define RCC_APB1LENR_SPI2EN     (1UL << 14)
 #define RCC_APB1LENR_USART3EN   (1UL << 18)
 #define RCC_APB1LENR_I2C1EN     (1UL << 21)
 #define RCC_APB2ENR_TIM1EN      (1UL << 0)
@@ -215,6 +224,7 @@ typedef struct {
 
 #define USART_CR3_DMAR      (1UL << 6)  /* DMA Enable Receiver         */
 #define USART_CR3_DMAT      (1UL << 7)  /* DMA Enable Transmitter      */
+#define USART_CR3_OVRDIS    (1UL << 12) /* Overrun Disable (safe circ RX DMA) */
 
 #define USART_ISR_RXNE      (1UL << 5)  /* Read data register not empty */
 #define USART_ISR_TC        (1UL << 6)  /* Transmission complete        */
@@ -258,6 +268,7 @@ typedef struct {
 #define DMA_SxCR_MSIZE_32       (2UL << 13)
 #define DMA_SxCR_PL_HIGH        (2UL << 16)
 #define DMA_SxCR_DBM            (1UL << 18)
+#define DMA_SxCR_CT             (1UL << 19)
 #define DMA_SxFCR_DMDIS         (1UL << 2)
 #define DMA_SxFCR_FTH_FULL      (3UL << 0)
 
@@ -430,6 +441,49 @@ typedef struct {
 #define JPEG_CR_OFF             (1UL << 14)
 #define JPEG_SR_COF             (1UL << 7)
 #define JPEG_SR_EOCF            (1UL << 5)
+
+/* ----------------------------------------------------------------------------
+ * STM32H743 SPIv2 Registers (SPI2 @ 0x40003800 — OpenMV4 H7 R2 1.8" LCD Shield)
+ * ---------------------------------------------------------------------------- */
+typedef struct {
+    __IO uint32_t CR1;          /* 0x00: Control Register 1 */
+    __IO uint32_t CR2;          /* 0x04: Control Register 2 (TSIZE) */
+    __IO uint32_t CFG1;         /* 0x08: Configuration Register 1 (MBR, FTHLV, DSIZE) */
+    __IO uint32_t CFG2;         /* 0x0C: Configuration Register 2 (AFCNTR, SSM, MASTER, COMM) */
+    __IO uint32_t IER;          /* 0x10: Interrupt Enable Register */
+    __IO uint32_t SR;           /* 0x14: Status Register */
+    __IO uint32_t IFCR;         /* 0x18: Interrupt/Status Flags Clear Register */
+    uint32_t      RESERVED0;    /* 0x1C */
+    __IO uint32_t TXDR;         /* 0x20: Transmit Data Register (access 8/16/32-bit!) */
+    uint32_t      RESERVED1[3]; /* 0x24..0x2C */
+    __IO uint32_t RXDR;         /* 0x30: Receive Data Register */
+} SPI_TypeDef;
+
+#define SPI2                    ((SPI_TypeDef *)SPI2_BASE)
+#define SPI_CR1_SPE             (1UL << 0)
+#define SPI_CR1_CSTART          (1UL << 9)
+#define SPI_CR1_CSUSP           (1UL << 10)
+#define SPI_CR1_SSI             (1UL << 12)
+#define SPI_CFG1_DSIZE_8BIT     (7UL << 0)
+#define SPI_CFG1_DSIZE_16BIT    (15UL << 0)
+#define SPI_CFG1_MBR_DIV8       (2UL << 28) /* 240 MHz PLL1_Q / 8  = 30.0 MHz */
+#define SPI_CFG1_MBR_DIV16      (3UL << 28) /* 240 MHz PLL1_Q / 16 = 15.0 MHz */
+#define SPI_CFG1_MBR_DIV32      (4UL << 28) /* 240 MHz PLL1_Q / 32 =  7.5 MHz */
+#define SPI_CFG2_COMM_FULLDUP   (0UL << 17)
+#define SPI_CFG2_COMM_SIMPLEXTX (1UL << 17)
+#define SPI_CFG2_MASTER         (1UL << 22)
+#define SPI_CFG2_CPHA           (1UL << 24)
+#define SPI_CFG2_CPOL           (1UL << 25)
+#define SPI_CFG2_SSM            (1UL << 26)
+#define SPI_CFG2_AFCNTR         (1UL << 31)
+#define SPI_SR_RXP              (1UL << 0)
+#define SPI_SR_TXP              (1UL << 1)
+#define SPI_SR_EOT              (1UL << 3)
+#define SPI_SR_TXTF             (1UL << 4)
+#define SPI_SR_TXC              (1UL << 12)
+#define SPI_IFCR_EOTC           (1UL << 3)
+#define SPI_IFCR_TXTFC          (1UL << 4)
+#define SPI_IFCR_ALL            (0x0FF8UL)
 
 /* ----------------------------------------------------------------------------
  * ARMv7-M Core SysTick Registers (0xE000E010)

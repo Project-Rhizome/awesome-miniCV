@@ -20,6 +20,7 @@ if(TARGET_BACKEND_UPPER STREQUAL "RENODE")
     set(PORT_SOURCES
         ports/renode/board_renode.c
         ports/renode/renode_csi.c
+        ports/renode/lcd_stub.c
     )
     message(STATUS "[minorCV] Backend: RENODE (macro TARGET_RENODE=1)")
 elseif(TARGET_BACKEND_UPPER STREQUAL "STM32H7_HW")
@@ -28,6 +29,7 @@ elseif(TARGET_BACKEND_UPPER STREQUAL "STM32H7_HW")
         ports/stm32h7/board_stm32h7.c
         ports/stm32h7/stm32_csi.c
         ports/stm32h7/hw_accel.c
+        ports/stm32h7/lcd_st7735.c
     )
     message(STATUS "[minorCV] Backend: STM32H7_HW (macro TARGET_STM32H7_HW=1)")
 else()
@@ -90,6 +92,7 @@ set(MPY_BINDING_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/py_image.c
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/py_csi.c
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/py_proto.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/py_lcd.c
 )
 
 set(MPY_INCLUDE_DIRS

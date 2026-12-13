@@ -58,6 +58,13 @@ void board_uart_putc(char c) {
     USART1->TDR = (uint32_t)(uint8_t)c;
 }
 
+int board_uart_try_getc(void) {
+    if ((USART1->ISR & USART_ISR_RXNE) != 0U) {
+        return (int)(USART1->RDR & 0xFFU);
+    }
+    return -1;
+}
+
 int board_uart_getc(void) {
     while ((USART1->ISR & USART_ISR_RXNE) == 0U) {
         /* Wait for received byte */

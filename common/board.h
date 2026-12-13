@@ -15,9 +15,10 @@ void board_early_init(void);
 /* Peripheral initialization (USART1 115200 8N1 console, GPIO mux, etc.) */
 void board_init(void);
 
-/* Blocking single-byte, text (\n -> \r\n), raw binary TX, and RX over USART1 */
+/* Blocking single-byte, non-blocking poll, text (\n -> \r\n), raw binary TX, and RX */
 void board_uart_putc(char c);
 int  board_uart_getc(void);
+int  board_uart_try_getc(void);
 void board_uart_write(const char *buf, size_t len);
 void board_uart_write_raw(const uint8_t *buf, size_t len);
 

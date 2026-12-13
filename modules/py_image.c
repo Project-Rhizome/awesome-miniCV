@@ -102,10 +102,14 @@ MP_DEFINE_CONST_OBJ_TYPE(
     locals_dict, &py_blob_locals_dict
 );
 
-static mp_obj_t py_blob_new(const imlib_blob_t *b) {
+mp_obj_t py_blob_new_from_c(const imlib_blob_t *b) {
     py_blob_obj_t *obj = mp_obj_malloc(py_blob_obj_t, &py_blob_type);
     obj->blob = *b;
     return MP_OBJ_FROM_PTR(obj);
+}
+
+static mp_obj_t py_blob_new(const imlib_blob_t *b) {
+    return py_blob_new_from_c(b);
 }
 
 int py_blob_extract(mp_obj_t obj, imlib_blob_t *out_blob) {
@@ -125,6 +129,12 @@ static uint8_t clamp_u8(mp_int_t v) {
     if (v < 0)   { return 0U; }
     if (v > 255) { return 255U; }
     return (uint8_t)v;
+}
+
+static int8_t clamp_i8(mp_int_t v, int8_t lo, int8_t hi) {
+    if (v < (mp_int_t)lo) { return lo; }
+    if (v > (mp_int_t)hi) { return hi; }
+    return (int8_t)v;
 }
 
 static uint16_t clamp_u16(mp_int_t v) {
@@ -150,10 +160,11 @@ static const imlib_roi_t *parse_optional_roi(mp_obj_t roi_obj, imlib_roi_t *stor
     return storage;
 }
 
-static size_t parse_thresholds(
-    pixformat_t pixfmt,
-    mp_obj_t thresh_obj,
-    imlib_threshold_t *out_thresholds
+size_t py_parse_thresholds(
+    pixformat_t         pixfmt,
+    imlib_color_space_t color_space,
+    mp_obj_t            thresh_obj,
+    imlib_threshold_t  *out_thresholds
 ) {
     size_t num_thresh = 0;
     mp_obj_t *thresh_items = NULL;
@@ -174,19 +185,38 @@ static size_t parse_thresholds(
                 clamp_u8(mp_obj_get_int(tvals[1]))
             );
         } else if (pixfmt == PIXFORMAT_RGB565 && tlen == 6) {
-            out_thresholds[i] = IMLIB_THRESH_RGB(
-                clamp_u8(mp_obj_get_int(tvals[0])),
-                clamp_u8(mp_obj_get_int(tvals[1])),
-                clamp_u8(mp_obj_get_int(tvals[2])),
-                clamp_u8(mp_obj_get_int(tvals[3])),
-                clamp_u8(mp_obj_get_int(tvals[4])),
-                clamp_u8(mp_obj_get_int(tvals[5]))
-            );
+            if (color_space == IMLIB_CS_LAB) {
+                out_thresholds[i] = IMLIB_THRESH_LAB(
+                    clamp_i8(mp_obj_get_int(tvals[0]), 0, 100),
+                    clamp_i8(mp_obj_get_int(tvals[1]), 0, 100),
+                    clamp_i8(mp_obj_get_int(tvals[2]), -128, 127),
+                    clamp_i8(mp_obj_get_int(tvals[3]), -128, 127),
+                    clamp_i8(mp_obj_get_int(tvals[4]), -128, 127),
+                    clamp_i8(mp_obj_get_int(tvals[5]), -128, 127)
+                );
+            } else {
+                out_thresholds[i] = IMLIB_THRESH_RGB(
+                    clamp_u8(mp_obj_get_int(tvals[0])),
+                    clamp_u8(mp_obj_get_int(tvals[1])),
+                    clamp_u8(mp_obj_get_int(tvals[2])),
+                    clamp_u8(mp_obj_get_int(tvals[3])),
+                    clamp_u8(mp_obj_get_int(tvals[4])),
+                    clamp_u8(mp_obj_get_int(tvals[5]))
+                );
+            }
         } else {
             mp_raise_ValueError(MP_ERROR_TEXT("threshold tuple length does not match pixformat"));
         }
     }
     return num_thresh;
+}
+
+static size_t parse_thresholds(
+    pixformat_t pixfmt,
+    mp_obj_t thresh_obj,
+    imlib_threshold_t *out_thresholds
+) {
+    return py_parse_thresholds(pixfmt, IMLIB_CS_RGB, thresh_obj, out_thresholds);
 }
 
 static void raise_on_imlib_err(int rc) {
@@ -244,14 +274,15 @@ static mp_obj_t py_image_data_addr(mp_obj_t self_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(py_image_data_addr_obj, py_image_data_addr);
 
-/* img.find_blobs(thresholds, pixels_threshold=16, area_threshold=16, roi=None) */
+/* img.find_blobs(thresholds, pixels_threshold=16, area_threshold=16, roi=None, lab=False) */
 static mp_obj_t py_image_find_blobs(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
-    enum { ARG_thresholds, ARG_pixels_threshold, ARG_area_threshold, ARG_roi };
+    enum { ARG_thresholds, ARG_pixels_threshold, ARG_area_threshold, ARG_roi, ARG_lab };
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_thresholds,       MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = mp_const_none } },
         { MP_QSTR_pixels_threshold, MP_ARG_INT,                   { .u_int = 16 } },
         { MP_QSTR_area_threshold,   MP_ARG_INT,                   { .u_int = 16 } },
         { MP_QSTR_roi,              MP_ARG_OBJ,                   { .u_obj = mp_const_none } },
+        { MP_QSTR_lab,              MP_ARG_BOOL,                  { .u_bool = false } },
     };
 
     const py_image_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
@@ -259,8 +290,9 @@ static mp_obj_t py_image_find_blobs(size_t n_args, const mp_obj_t *pos_args, mp_
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
                      MP_ARRAY_SIZE(allowed_args), allowed_args, args);
 
+    imlib_color_space_t cs = args[ARG_lab].u_bool ? IMLIB_CS_LAB : IMLIB_CS_RGB;
     imlib_threshold_t c_thresholds[IMLIB_MAX_THRESHOLDS];
-    size_t num_thresh = parse_thresholds(self->img.pixfmt, args[ARG_thresholds].u_obj, c_thresholds);
+    size_t num_thresh = py_parse_thresholds(self->img.pixfmt, cs, args[ARG_thresholds].u_obj, c_thresholds);
 
     imlib_roi_t roi_storage;
     const imlib_roi_t *roi = parse_optional_roi(args[ARG_roi].u_obj, &roi_storage);
@@ -274,8 +306,8 @@ static mp_obj_t py_image_find_blobs(size_t n_args, const mp_obj_t *pos_args, mp_
     size_t count = 0;
     imlib_blob_stats_t stats;
 
-    int rc = imlib_find_blobs_roi(
-        &self->img, c_thresholds, num_thresh,
+    int rc = imlib_find_blobs_roi_ex(
+        &self->img, c_thresholds, num_thresh, cs,
         min_pixels, min_area, roi,
         blobs, 16U, &count, &stats
     );
@@ -519,7 +551,7 @@ static mp_obj_t py_image_get_regression(size_t n_args, const mp_obj_t *pos_args,
 static MP_DEFINE_CONST_FUN_OBJ_KW(py_image_get_regression_obj, 2, py_image_get_regression);
 
 /* img.fused_find_blobs(thresholds, pixels_threshold=16, area_threshold=16,
- *                      roi=None, morph=0, denoise=False, lens_k1=0.0) -> list[Blob] */
+ *                      roi=None, morph=0, denoise=False, lens_k1=0.0, lab=False) -> list[Blob] */
 static mp_obj_t py_image_fused_find_blobs(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     enum {
         ARG_thresholds,
@@ -529,6 +561,7 @@ static mp_obj_t py_image_fused_find_blobs(size_t n_args, const mp_obj_t *pos_arg
         ARG_morph,
         ARG_denoise,
         ARG_lens_k1,
+        ARG_lab,
     };
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_thresholds,       MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = mp_const_none } },
@@ -538,6 +571,7 @@ static mp_obj_t py_image_fused_find_blobs(size_t n_args, const mp_obj_t *pos_arg
         { MP_QSTR_morph,            MP_ARG_INT,                   { .u_int = IMLIB_MORPH_NONE } },
         { MP_QSTR_denoise,          MP_ARG_BOOL,                  { .u_bool = false } },
         { MP_QSTR_lens_k1,          MP_ARG_OBJ,                   { .u_obj = mp_const_none } },
+        { MP_QSTR_lab,              MP_ARG_BOOL,                  { .u_bool = false } },
     };
 
     const py_image_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
@@ -545,8 +579,9 @@ static mp_obj_t py_image_fused_find_blobs(size_t n_args, const mp_obj_t *pos_arg
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
                      MP_ARRAY_SIZE(allowed_args), allowed_args, args);
 
+    imlib_color_space_t cs = args[ARG_lab].u_bool ? IMLIB_CS_LAB : IMLIB_CS_RGB;
     imlib_threshold_t c_thresholds[IMLIB_MAX_THRESHOLDS];
-    size_t num_thresh = parse_thresholds(self->img.pixfmt, args[ARG_thresholds].u_obj, c_thresholds);
+    size_t num_thresh = py_parse_thresholds(self->img.pixfmt, cs, args[ARG_thresholds].u_obj, c_thresholds);
 
     imlib_roi_t roi_storage;
     const imlib_roi_t *roi = parse_optional_roi(args[ARG_roi].u_obj, &roi_storage);
@@ -560,6 +595,7 @@ static mp_obj_t py_image_fused_find_blobs(size_t n_args, const mp_obj_t *pos_arg
                         ? (uint32_t)args[ARG_pixels_threshold].u_int : 1U;
     cfg.min_area    = (args[ARG_area_threshold].u_int > 0)
                         ? (uint32_t)args[ARG_area_threshold].u_int : 1U;
+    cfg.color_space = cs;
 
     imlib_blob_t blobs[16];
     size_t count = 0;
@@ -613,6 +649,13 @@ mp_obj_t py_image_new(const image_t *img) {
     py_image_obj_t *obj = mp_obj_malloc(py_image_obj_t, &py_image_type);
     obj->img = *img;
     return MP_OBJ_FROM_PTR(obj);
+}
+
+const image_t *py_image_get_c(mp_obj_t obj) {
+    if (!mp_obj_is_type(obj, &py_image_type)) {
+        return NULL;
+    }
+    return &((const py_image_obj_t *)MP_OBJ_TO_PTR(obj))->img;
 }
 
 /* ============================================================================

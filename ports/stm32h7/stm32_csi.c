@@ -5,6 +5,7 @@
 #include "omv_csi.h"
 #include "board.h"
 #include "cortex_m7_cache.h"
+#include "dwt_perf.h"
 #include "fb_alloc.h"
 #include "framebuffer.h"
 #include "mem_layout.h"
@@ -13,6 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 /* ============================================================================
  * STM32H743 Real Hardware CSI Driver — OpenMV4 H7 R2 (MT9M114 + DCMI + DMA2)
@@ -57,15 +59,30 @@ static uint32_t    s_height       = 0U;
 static uint32_t    s_frame_bytes  = 0U;
 static uint32_t    s_buf_count    = 0U;
 
+/* Cached MT9M114 hardware output state (avoids redundant I2C config-changes) */
+static uint32_t    s_sensor_w      = 0U;
+static uint32_t    s_sensor_h      = 0U;
+static pixformat_t s_sensor_pixfmt = PIXFORMAT_INVALID;
+
 static volatile uint32_t s_frame_seq     = 0U;
 static volatile uint32_t s_vsync_count   = 0U;
 static volatile uint32_t s_dropped_count = 0U;
 static volatile uint8_t  s_frame_done    = 0U;
 static volatile uint8_t  s_frame_ovr     = 0U;
 
-/* Multi-burst DMA2 state for frames > 262,140 B (e.g. VGA 640x480 Gray = 307,200 B) */
+/* Multi-burst DMA2 state for Mode A frames > 262,140 B */
 static volatile uint32_t s_dma_rem_words = 0U;
 static volatile uint32_t s_dma_next_addr = 0U;
+
+/* Mode B: Zero-Framebuffer DCMI + DMA2 Double-Buffer (DBM) line-streaming state */
+static volatile uint8_t  s_stream_mode          = 0U;
+static volatile uint32_t s_stream_total_strips  = 0U;
+static volatile uint32_t s_stream_strips_done   = 0U;
+static volatile uint32_t s_stream_overruns      = 0U;
+static volatile uint32_t s_stream_last_done_cyc = 0U;
+static volatile uint8_t  s_stream_ring_buf[8];
+static volatile uint32_t s_stream_ring_head     = 0U;
+static volatile uint32_t s_stream_ring_tail     = 0U;
 
 static void hw_delay_ms(uint32_t ms) {
     uint32_t start = board_millis();
@@ -308,6 +325,27 @@ static void dma2_start_chunk(uint32_t dst_addr, uint32_t words) {
 void DMA2_Stream1_IRQHandler(void) {
     DMA2->LIFCR = (0x3DUL << 6);
 
+    if (s_stream_mode) {
+        /* Double-Buffer Mode (DBM): if CT==1 hardware switched to M1AR so M0AR (0) finished! */
+        uint8_t finished_idx = ((DMA2->STREAM[1].CR & DMA_SxCR_CT) != 0U) ? 0U : 1U;
+        uint32_t next_head   = (s_stream_ring_head + 1U) & 7U;
+        if (next_head == s_stream_ring_tail) {
+            s_stream_overruns++;
+        } else {
+            s_stream_ring_buf[s_stream_ring_head] = finished_idx;
+            s_stream_ring_head = next_head;
+        }
+        uint32_t done = ++s_stream_strips_done;
+        if (done >= s_stream_total_strips) {
+            s_stream_last_done_cyc = dwt_cycles();
+            DCMI->CR = 0U;
+            DMA2->STREAM[1].CR &= ~DMA_SxCR_EN;
+            s_vsync_count++;
+            s_frame_done = 1U;
+        }
+        return;
+    }
+
     if (s_dma_rem_words > 0U) {
         uint32_t chunk = (s_dma_rem_words > DMA_MAX_WORDS_PER_BURST)
                        ? DMA_MAX_WORDS_PER_BURST
@@ -329,11 +367,139 @@ void DCMI_IRQHandler(void) {
     if ((mis & DCMI_MIS_OVR_MIS) != 0U) {
         s_frame_ovr = 1U;
         s_dropped_count++;
+        if (s_stream_mode) {
+            s_stream_overruns++;
+        }
     }
     if ((mis & DCMI_MIS_FRAME_MIS) != 0U) {
         s_vsync_count++;
         s_frame_done = 1U;
     }
+}
+
+/* ============================================================================
+ * MT9M114 Sensor Optimization, Errata, AWB CCM & Color-Pipeline Tables
+ * (Stored in Flash .rodata — zero ITCM/DTCM/AXI RAM cost!)
+ * ============================================================================ */
+
+static const uint16_t k_mt9m114_opt_regs[][2] = {
+    /* Sensor Optimization (onsemi MT9M114 recommended init) */
+    { 0x316AU, 0x8270U },
+    { 0x316CU, 0x8270U },
+    { 0x3ED0U, 0x2305U },
+    { 0x3ED2U, 0x77CFU },
+    { 0x316EU, 0x8202U },
+    { 0x3180U, 0x87FFU },
+    { 0x30D4U, 0x6080U },
+    { 0xA802U, 0x0008U },
+    /* Errata 1 (Column Bands mitigation) */
+    { 0x3E14U, 0xFF39U },
+};
+
+/* Burst write starting at 0xC892 (CAM_AWB_CCM_L/M/R 3x3 color matrices) */
+static const uint8_t k_mt9m114_awb_ccm[] = {
+    0xC8U, 0x92U,
+    0x02U, 0x67U, 0xFFU, 0x1AU, 0xFFU, 0xB3U, 0xFFU, 0x80U, 0x01U, 0x66U, 0x00U, 0x03U,
+    0xFFU, 0x9AU, 0xFEU, 0xB4U, 0x02U, 0x4DU, 0x01U, 0xBFU, 0xFFU, 0x01U, 0xFFU, 0xF3U,
+    0xFFU, 0x75U, 0x01U, 0x98U, 0xFFU, 0xFDU, 0xFFU, 0x9AU, 0xFEU, 0xE7U, 0x02U, 0xA8U,
+    0x01U, 0xD9U, 0xFFU, 0x26U, 0xFFU, 0xF3U, 0xFFU, 0xB3U, 0x01U, 0x32U, 0xFFU, 0xE8U,
+    0xFFU, 0xDAU, 0xFEU, 0xCDU, 0x02U, 0xC2U,
+};
+
+/* Burst write starting at 0xC8F4 (CAM_AWB_AWB_WEIGHTS[0..7]) */
+static const uint8_t k_mt9m114_awb_weights[] = {
+    0xC8U, 0xF4U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0xE7U, 0x24U,
+    0x15U, 0x83U, 0x20U, 0x45U, 0x03U, 0xFFU, 0x00U, 0x7CU,
+};
+
+static const struct { uint16_t reg; uint8_t val; } k_mt9m114_cpipe_8[] = {
+    { 0xC92AU, 0x80U }, /* CAM_LL_START_SATURATION */
+    { 0xC92BU, 0x4BU }, /* CAM_LL_END_SATURATION */
+    { 0xC92CU, 0x00U }, /* CAM_LL_START_DESATURATION */
+    { 0xC92DU, 0xFFU }, /* CAM_LL_END_DESATURATION */
+    { 0xC92EU, 0x3CU }, /* CAM_LL_START_DEMOSAIC */
+    { 0xC92FU, 0x02U }, /* CAM_LL_START_AP_GAIN */
+    { 0xC930U, 0x06U }, /* CAM_LL_START_AP_THRESH */
+    { 0xC931U, 0x64U }, /* CAM_LL_STOP_DEMOSAIC */
+    { 0xC932U, 0x01U }, /* CAM_LL_STOP_AP_GAIN */
+    { 0xC933U, 0x0CU }, /* CAM_LL_STOP_AP_THRESH */
+    { 0xC934U, 0x3CU }, /* CAM_LL_START_NR_RED */
+    { 0xC935U, 0x3CU }, /* CAM_LL_START_NR_GREEN */
+    { 0xC936U, 0x3CU }, /* CAM_LL_START_NR_BLUE */
+    { 0xC937U, 0x0FU }, /* CAM_LL_START_NR_THRESH */
+    { 0xC938U, 0x64U }, /* CAM_LL_STOP_NR_RED */
+    { 0xC939U, 0x64U }, /* CAM_LL_STOP_NR_GREEN */
+    { 0xC93AU, 0x64U }, /* CAM_LL_STOP_NR_BLUE */
+    { 0xC93BU, 0x32U }, /* CAM_LL_STOP_NR_THRESH */
+    { 0xC942U, 0x38U }, /* CAM_LL_START_CONTRAST_GRADIENT */
+    { 0xC943U, 0x30U }, /* CAM_LL_STOP_CONTRAST_GRADIENT */
+    { 0xC944U, 0x50U }, /* CAM_LL_START_CONTRAST_LUMA_PERCENTAGE */
+    { 0xC945U, 0x19U }, /* CAM_LL_STOP_CONTRAST_LUMA_PERCENTAGE */
+    { 0xC950U, 0x05U }, /* CAM_LL_CLUSTER_DC_GATE_PERCENTAGE */
+    { 0xC951U, 0x40U }, /* CAM_LL_SUMMING_SENSITIVITY_FACTOR */
+    { 0xC87AU, 0x37U }, /* CAM_AET_TARGET_AVERAGE_LUMA (55 = natural exposure) */
+    { 0xC87BU, 0x1BU }, /* CAM_AET_TARGET_AVERAGE_LUMA_DARK */
+    { 0xC878U, 0x00U }, /* CAM_AET_AEMODE */
+    { 0xB42AU, 0x05U }, /* CCM_DELTA_GAIN */
+    { 0xA80AU, 0x20U }, /* AE_TRACK_AE_TRACKING_DAMPENING_SPEED */
+};
+
+static const uint16_t k_mt9m114_cpipe_16[][2] = {
+    { 0xC926U, 0x0020U }, /* CAM_LL_START_BRIGHTNESS */
+    { 0xC928U, 0x009AU }, /* CAM_LL_STOP_BRIGHTNESS */
+    { 0xC946U, 0x0070U }, /* CAM_LL_START_GAIN_METRIC */
+    { 0xC948U, 0x00F3U }, /* CAM_LL_STOP_GAIN_METRIC */
+    { 0xC952U, 0x0020U }, /* CAM_LL_START_TARGET_LUMA_BM */
+    { 0xC954U, 0x009AU }, /* CAM_LL_STOP_TARGET_LUMA_BM */
+    { 0xC93CU, 0x0020U }, /* CAM_LL_START_CONTRAST_BM */
+    { 0xC93EU, 0x009AU }, /* CAM_LL_STOP_CONTRAST_BM */
+    { 0xC940U, 0x00DCU }, /* CAM_LL_GAMMA */
+    { 0xC94AU, 0x0230U }, /* CAM_LL_START_FADE_TO_BLACK_LUMA */
+    { 0xC94CU, 0x0010U }, /* CAM_LL_STOP_FADE_TO_BLACK_LUMA */
+    { 0xC94EU, 0x01CDU }, /* CAM_LL_CLUSTER_DC_TH_BM */
+    { 0xC890U, 0x0080U }, /* CAM_AET_TARGET_GAIN */
+    { 0xC886U, 0x0100U }, /* CAM_AET_AE_MAX_VIRT_AGAIN */
+    { 0xC87CU, 0x005AU }, /* CAM_AET_BLACK_CLIPPING_TARGET */
+};
+
+/* Program MT9M114 output dimensions, pixel format, AWB clip window, and 5x5 AE
+ * statistics grid window cleanly via its internal ISP MCU. */
+static int hw_configure_mt9m114_output(uint32_t w, uint32_t h, pixformat_t pixfmt) {
+    if (s_sensor_w == w && s_sensor_h == h && s_sensor_pixfmt == pixfmt) {
+        return CSI_OK;
+    }
+
+    uint16_t ae_tile_w = (uint16_t)((w >= 5U) ? ((w / 5U) - 1U) : (w - 1U));
+    uint16_t ae_tile_h = (uint16_t)((h >= 5U) ? ((h / 5U) - 1U) : (h - 1U));
+
+    /* 0x0102 = RGB565 LE (SWAP_BYTES=1); 0x0002 = YUV422 (DCMI BSM_1_OF_2 -> Y8) */
+    uint16_t fmt_val = (pixfmt == PIXFORMAT_RGB565) ? 0x0102U : 0x0002U;
+    if (mt9m114_write8(0xC85CU, 0x03U) != 0 ||             /* 8-bit cam_crop_cropmode = AUTO */
+        mt9m114_write16(0xC868U, (uint16_t)w) != 0 ||      /* cam_output_width */
+        mt9m114_write16(0xC86AU, (uint16_t)h) != 0 ||      /* cam_output_height */
+        mt9m114_write16(0xC86CU, fmt_val) != 0 ||          /* cam_output_format */
+        /* AWB clip window MUST match output dimensions */
+        mt9m114_write16(0xC914U, 0U) != 0 ||
+        mt9m114_write16(0xC916U, 0U) != 0 ||
+        mt9m114_write16(0xC918U, (uint16_t)(w - 1U)) != 0 ||
+        mt9m114_write16(0xC91AU, (uint16_t)(h - 1U)) != 0 ||
+        /* AE 5x5 tile initial window MUST be (w/5)-1 x (h/5)-1 (fixes whiteout!) */
+        mt9m114_write16(0xC91CU, 0U) != 0 ||
+        mt9m114_write16(0xC91EU, 0U) != 0 ||
+        mt9m114_write16(0xC920U, ae_tile_w) != 0 ||
+        mt9m114_write16(0xC922U, ae_tile_h) != 0 ||
+        mt9m114_write8(0xE801U, 0x00U) != 0 ||             /* AUTO_BINNING_MODE = 0 */
+        mt9m114_write16(0xBC04U, 0x0000U) != 0 ||          /* LL_ALGO = 0 */
+        mt9m114_write16(0xC984U, 0x8008U) != 0 ||          /* cam_port_output_control */
+        mt9m114_apply_config_change() != 0) {
+        return CSI_ERR_NOT_READY;
+    }
+
+    s_sensor_w      = w;
+    s_sensor_h      = h;
+    s_sensor_pixfmt = pixfmt;
+    return CSI_OK;
 }
 
 static int hw_reconfigure_sensor_and_fb(void) {
@@ -370,17 +536,9 @@ static int hw_reconfigure_sensor_and_fb(void) {
         return CSI_ERR_NOMEM;
     }
 
-    /* Program MT9M114 output dimensions & pixel format */
-    if (mt9m114_write16(0xC868U, (uint16_t)w) != 0 ||
-        mt9m114_write16(0xC86AU, (uint16_t)h) != 0) {
-        return CSI_ERR_NOT_READY;
-    }
-
-    /* 0x0102 = RGB565 LE; 0x0002 = YUV422 (DCMI BSM_1_OF_2 drops U/V in hardware!) */
-    uint16_t fmt_val = (s_pixfmt == PIXFORMAT_RGB565) ? 0x0102U : 0x0002U;
-    if (mt9m114_write16(0xC86CU, fmt_val) != 0 ||
-        mt9m114_apply_config_change() != 0) {
-        return CSI_ERR_NOT_READY;
+    int rc = hw_configure_mt9m114_output(w, h, s_pixfmt);
+    if (rc != CSI_OK) {
+        return rc;
     }
 
     s_width       = w;
@@ -401,9 +559,16 @@ int csi_init(void) {
     s_height        = 0U;
     s_frame_bytes   = 0U;
     s_buf_count     = 0U;
+    s_sensor_w      = 0U;
+    s_sensor_h      = 0U;
+    s_sensor_pixfmt = PIXFORMAT_INVALID;
     s_frame_seq     = 0U;
     s_vsync_count   = 0U;
     s_dropped_count = 0U;
+    s_stream_mode   = 0U;
+
+    framebuffer_deinit(&s_fb);
+    fb_alloc_init();
 
     /* 1. Power & GPIO setup (OpenMV4 H7 R2 verified pins) */
     dcmi_gpio_and_periph_init();
@@ -435,44 +600,64 @@ int csi_init(void) {
         return CSI_ERR_NOT_READY;
     }
 
-    /* 5. Enable XDMA direct logical variable access & parallel output port (0x001A) */
-    uint16_t reg1a = 0U;
-    (void)mt9m114_read16(s_i2c_addr, 0x001AU, &reg1a);
-    /* Ensure PARALLEL_ENABLE (bit 9) = 1, MIPI_TX_EN (bit 8) = 0, OE_N (bit 3) = 0, RESET (bit 0) = 0 */
-    uint16_t new1a = (uint16_t)((reg1a & ~(0x0109U)) | 0x0200U);
-    (void)mt9m114_write16(0x001AU, new1a);
-    printf("  [MT9M114] reg 0x001A: 0x%04X -> 0x%04X\n", (unsigned)reg1a, (unsigned)new1a);
-    (void)mt9m114_write16(0x098EU, 0x0000U);
-    hw_delay_ms(5U);
+    /* 5. Clean MT9M114 soft reset & wait for internal ISP MCU to leave STANDBY */
+    (void)mt9m114_write16(0x001AU, 0x0001U); /* SYSCTL_SOFT_RESET */
+    hw_delay_ms(2U);
+    (void)mt9m114_write16(0x001AU, 0x0000U);
+    hw_delay_ms(50U);
 
-    static const struct { uint16_t reg; uint16_t val; } k_mt9m114_init[] = {
-        { 0x0016U, 0x006FU }, /* PAD_SLEW */
-        { 0x001EU, 0x0777U }, /* PAD_SLEW2 */
-        { 0x0982U, 0x000BU }, /* PLL_DIV */
-        { 0x098AU, 0x480CU }, /* PLL_P3 */
-        { 0xC800U, 0x0000U }, /* Y_ADDR_START = 0 */
-        { 0xC802U, 0x0000U }, /* X_ADDR_START = 0 */
-        { 0xC804U, 0x03CDU }, /* Y_ADDR_END   = 973 */
-        { 0xC806U, 0x050DU }, /* X_ADDR_END   = 1293 */
-        { 0xC808U, 0x02DCU }, /* PIXCLK_H (48 MHz) */
-        { 0xC80AU, 0x6C00U }, /* PIXCLK_L */
-        { 0xC80CU, 0x0001U }, /* ROW_SPEED */
-        { 0xC812U, 0x0210U }, /* FRAME_LEN_LINES = 528 */
-        { 0xC814U, 0x049EU }, /* LINE_LEN_PCK    = 1182 */
-        { 0xC834U, 0x0333U }, /* READ_MODE (binning/mirror) */
-        { 0xC858U, 0x0280U }, /* CROP_WINDOW_WIDTH  = 640 */
-        { 0xC85AU, 0x01E0U }, /* CROP_WINDOW_HEIGHT = 480 */
-        { 0xC85CU, 0x0342U }, /* CROP_MODE = auto */
-        { 0xC86EU, 0x0018U }, /* OUTPUT_FORMAT_YUV */
-        { 0xC870U, 0x00FAU }, /* OUTPUT_FORMAT_RGB */
-    };
-
-    for (size_t i = 0U; i < (sizeof(k_mt9m114_init) / sizeof(k_mt9m114_init[0])); ++i) {
-        if (mt9m114_write16(k_mt9m114_init[i].reg, k_mt9m114_init[i].val) != 0) {
-            printf("  [MT9M114] init write fail at reg=0x%04X\n", (unsigned)k_mt9m114_init[i].reg);
-            return CSI_ERR_NOT_READY;
+    uint32_t boot_t0 = board_millis();
+    while ((uint32_t)(board_millis() - boot_t0) < 250U) {
+        uint16_t st = 0U;
+        if (mt9m114_read16(s_i2c_addr, 0xDC00U, &st) == 0 && ((st & 0xFFU) != 0x52U)) {
+            break;
         }
+        hw_delay_ms(5U);
     }
+
+    /* Enable XDMA direct logical variable access */
+    (void)mt9m114_write16(0x098EU, 0x0000U);
+
+    /* 6. Apply Errata 2 (Black Frame Output) + PLL 24->48 MHz + Sensor Opt + Errata 1 */
+    uint16_t r301a = 0U;
+    if (mt9m114_read16(s_i2c_addr, 0x301AU, &r301a) == 0) {
+        (void)mt9m114_write16(0x301AU, (uint16_t)(r301a | (1U << 9)));
+    }
+    (void)mt9m114_write16(0xC980U, 0x0120U); /* PLL: XCLK=24MHz, M=32, N=1 -> PIXCLK=48MHz */
+
+    for (size_t i = 0U; i < (sizeof(k_mt9m114_opt_regs) / sizeof(k_mt9m114_opt_regs[0])); ++i) {
+        (void)mt9m114_write16(k_mt9m114_opt_regs[i][0], k_mt9m114_opt_regs[i][1]);
+    }
+
+    /* 7. Load AWB Color Correction Matrices, AWB Weights & Color Pipeline (CPIPE) */
+    (void)i2c1_write_bytes(s_i2c_addr, k_mt9m114_awb_ccm, (uint32_t)sizeof(k_mt9m114_awb_ccm));
+    (void)mt9m114_write8(0xC8F2U, 0x03U);    /* CAM_AWB_XSCALE */
+    (void)mt9m114_write8(0xC8F3U, 0x02U);    /* CAM_AWB_YSCALE */
+    (void)mt9m114_write16(0xC904U, 0x0033U); /* CAM_AWB_X_SHIFT_PRE_ADJ */
+    (void)mt9m114_write16(0xC906U, 0x003CU); /* CAM_AWB_Y_SHIFT_PRE_ADJ */
+    (void)i2c1_write_bytes(s_i2c_addr, k_mt9m114_awb_weights, (uint32_t)sizeof(k_mt9m114_awb_weights));
+    for (uint16_t reg = 0xC90CU; reg <= 0xC911U; ++reg) {
+        uint8_t k = 0x80U;
+        if (reg == 0xC90FU) {
+            k = 0x88U; /* CAM_AWB_K_R_R: warm red gain under cool indoor/LED lighting */
+        } else if (reg == 0xC911U) {
+            k = 0x78U; /* CAM_AWB_K_B_R: trim excess blue tint on cool white scenes */
+        }
+        (void)mt9m114_write8(reg, k);
+    }
+
+    for (size_t i = 0U; i < (sizeof(k_mt9m114_cpipe_8) / sizeof(k_mt9m114_cpipe_8[0])); ++i) {
+        (void)mt9m114_write8(k_mt9m114_cpipe_8[i].reg, k_mt9m114_cpipe_8[i].val);
+    }
+    for (size_t i = 0U; i < (sizeof(k_mt9m114_cpipe_16) / sizeof(k_mt9m114_cpipe_16[0])); ++i) {
+        (void)mt9m114_write16(k_mt9m114_cpipe_16[i][0], k_mt9m114_cpipe_16[i][1]);
+    }
+
+    /* 8. Parallel port control, pad slew & upright PCB orientation (HMIRROR | VFLIP) */
+    (void)mt9m114_write16(0xC984U, 0x8008U); /* cam_port_output_control: parallel + clock slowdown */
+    (void)mt9m114_write16(0x001EU, 0x0777U); /* PAD_SLEW */
+    (void)mt9m114_write16(0xC834U, 0x0003U); /* SENSOR_CONTROL_READ_MODE: HMIRROR | VFLIP */
+    (void)mt9m114_write8(0xC85CU, 0x03U);    /* 8-bit cam_crop_cropmode = AUTO */
 
     /* Trigger initial config change so MT9M114 transitions to STREAMING (0x31) */
     (void)mt9m114_apply_config_change();
@@ -522,6 +707,14 @@ int csi_snapshot(image_t *img, uint32_t timeout_ms) {
         return CSI_ERR_INVALID;
     }
 
+    /* If Mode B changed MT9M114 output resolution, seamlessly restore Mode A sensor config */
+    if (s_sensor_w != s_width || s_sensor_h != s_height || s_sensor_pixfmt != s_pixfmt) {
+        int rc = hw_configure_mt9m114_output(s_width, s_height, s_pixfmt);
+        if (rc != CSI_OK) {
+            return rc;
+        }
+    }
+
     if (s_active_vbuf != NULL) {
         (void)framebuffer_release(&s_fb, s_active_vbuf);
         s_active_vbuf = NULL;
@@ -538,6 +731,7 @@ int csi_snapshot(image_t *img, uint32_t timeout_ms) {
                          ? DMA_MAX_WORDS_PER_BURST
                          : total_words;
 
+    s_stream_mode   = 0U;
     s_frame_done    = 0U;
     s_frame_ovr     = 0U;
     s_dma_rem_words = total_words - first_chunk;
@@ -549,7 +743,7 @@ int csi_snapshot(image_t *img, uint32_t timeout_ms) {
 
     dma2_start_chunk((uint32_t)(uintptr_t)vb->data, first_chunk);
 
-    /* Enable DCMI in snapshot mode; hardware BSM_1_OF_2 extracts Y8 for Grayscale! */
+    /* Enable DCMI in snapshot mode (PCKPOL=0, HSPOL=0, VSPOL=0 — verified on factory OpenMV4 H7 R2!) */
     uint32_t cr = DCMI_CR_ENABLE | DCMI_CR_CM_SNAPSHOT;
     if (s_pixfmt == PIXFORMAT_GRAYSCALE) {
         cr |= DCMI_CR_BSM_1_OF_2;
@@ -597,6 +791,196 @@ int csi_snapshot(image_t *img, uint32_t timeout_ms) {
     return CSI_OK;
 }
 
+/* ============================================================================
+ * Mode B: Zero-Framebuffer DCMI + DMA2 Double-Buffer (DBM) Line-Streaming
+ *
+ * Uses ONLY 2 x 8-line ping-pong DMA strips in AXI SRAM (10 KB for QVGA RGB565,
+ * 20 KB for VGA RGB565 or HD 1280x720 Grayscale!) and processes strip N on the
+ * 480 MHz CPU in parallel while DCMI DMA2 fills strip N+1!
+ * ============================================================================ */
+int csi_stream_find_blobs(
+    pixformat_t              pixfmt,
+    framesize_t              framesize,
+    const imlib_threshold_t *thresholds,
+    size_t                   num_thresholds,
+    imlib_color_space_t      color_space,
+    imlib_morph_op_t         morph_op,
+    uint32_t                 min_pixels,
+    uint32_t                 min_area,
+    imlib_blob_t            *out_blobs,
+    size_t                   max_blobs,
+    size_t                  *out_count,
+    csi_stream_stats_t      *out_stats,
+    uint32_t                 timeout_ms
+) {
+    if (out_count != NULL) { *out_count = 0U; }
+    if (out_stats != NULL) { memset(out_stats, 0, sizeof(*out_stats)); }
+    if (!s_csi_inited) { return CSI_ERR_NOT_READY; }
+    if (out_blobs == NULL || max_blobs == 0U || out_count == NULL) {
+        return CSI_ERR_INVALID;
+    }
+
+    uint32_t w = 0U, h = 0U;
+    if (csi_framesize_dims(framesize, &w, &h) != CSI_OK) {
+        return CSI_ERR_INVALID;
+    }
+    uint32_t bpp = image_bpp(pixfmt);
+    if (bpp == 0U) {
+        return CSI_ERR_UNSUPPORTED;
+    }
+
+    /* Configure MT9M114 output if needed (cached -> 0 ms on repeated calls!) */
+    int rc = hw_configure_mt9m114_output(w, h, pixfmt);
+    if (rc != CSI_OK) {
+        return rc;
+    }
+
+    const uint32_t strip_lines = ((h % 8U) == 0U) ? 8U : 4U;
+    const uint32_t row_bytes   = w * bpp;
+    const uint32_t strip_bytes = row_bytes * strip_lines;
+    const uint32_t total_strips = h / strip_lines;
+
+    if (fb_alloc_mark() != 0) {
+        return CSI_ERR_NOMEM;
+    }
+
+    /* Allocate 2 x 32-byte aligned ping-pong strips ONLY (never a full framebuffer!) */
+    uint8_t *strip0 = (uint8_t *)fb_alloc(strip_bytes);
+    uint8_t *strip1 = (uint8_t *)fb_alloc(strip_bytes);
+    if (strip0 == NULL || strip1 == NULL) {
+        fb_alloc_free_till_mark();
+        return CSI_ERR_NOMEM;
+    }
+
+    imlib_stream_ctx_t sctx;
+    rc = imlib_stream_begin(&sctx, w, h, pixfmt, thresholds, num_thresholds,
+                            color_space, morph_op, min_pixels, min_area);
+    if (rc != IMLIB_OK) {
+        fb_alloc_free_till_mark();
+        return (rc == IMLIB_ERR_NOMEM) ? CSI_ERR_NOMEM : CSI_ERR_INVALID;
+    }
+
+    dwt_init();
+    uint32_t cyc_start = dwt_cycles();
+
+    /* Arm DMA2 Stream1 in hardware Double-Buffer Mode (DBM) */
+    s_stream_mode          = 1U;
+    s_stream_total_strips  = total_strips;
+    s_stream_strips_done   = 0U;
+    s_stream_overruns      = 0U;
+    s_stream_last_done_cyc = 0U;
+    s_stream_ring_head     = 0U;
+    s_stream_ring_tail     = 0U;
+    s_frame_done           = 0U;
+    s_frame_ovr            = 0U;
+
+    DCMI->CR  = 0U;
+    DCMI->ICR = DCMI_ICR_ALL;
+    DCMI->IER = DCMI_IER_FRAME_IE | DCMI_IER_OVR_IE;
+
+    DMA_Stream_TypeDef *st = &DMA2->STREAM[1];
+    st->CR &= ~DMA_SxCR_EN;
+    while ((st->CR & DMA_SxCR_EN) != 0U) {
+    }
+    DMA2->LIFCR = (0x3DUL << 6);
+
+    st->PAR  = (uint32_t)(uintptr_t)&DCMI->DR;
+    st->M0AR = (uint32_t)(uintptr_t)strip0;
+    st->M1AR = (uint32_t)(uintptr_t)strip1;
+    st->NDTR = strip_bytes >> 2;
+    st->FCR  = DMA_SxFCR_DMDIS | DMA_SxFCR_FTH_FULL;
+    st->CR   = DMA_SxCR_DIR_P2M | DMA_SxCR_MINC |
+               DMA_SxCR_PSIZE_32 | DMA_SxCR_MSIZE_32 |
+               (3UL << 16) | DMA_SxCR_DBM | DMA_SxCR_CIRC |
+               DMA_SxCR_TCIE | DMA_SxCR_EN;
+
+    uint32_t cr = DCMI_CR_ENABLE | DCMI_CR_CM_SNAPSHOT;
+    if (pixfmt == PIXFORMAT_GRAYSCALE) {
+        cr |= DCMI_CR_BSM_1_OF_2;
+    }
+    DCMI->CR = cr;
+    DCMI->CR = cr | DCMI_CR_CAPTURE;
+
+    uint32_t consumed_strips = 0U;
+    uint32_t cur_y           = 0U;
+    uint32_t t0              = board_millis();
+
+    while (consumed_strips < total_strips) {
+        if (s_stream_ring_tail != s_stream_ring_head) {
+            uint8_t idx = s_stream_ring_buf[s_stream_ring_tail];
+            s_stream_ring_tail = (s_stream_ring_tail + 1U) & 7U;
+
+            uint8_t *buf = (idx == 0U) ? strip0 : strip1;
+            /* Invalidate ONLY this tiny 5-10 KB strip in L1 D-Cache! */
+            scb_invalidate_dcache_by_addr(buf, strip_bytes);
+
+            for (uint32_t r = 0U; r < strip_lines; ++r) {
+                imlib_stream_feed_row(&sctx, buf + (r * row_bytes), cur_y++);
+            }
+            consumed_strips++;
+        } else {
+            if (s_frame_done && s_stream_ring_tail == s_stream_ring_head) {
+                /* DCMI frame ended on final partial strip: flush all completed scanlines */
+                uint32_t words_per_strip = strip_bytes >> 2;
+                uint32_t rem_words = st->NDTR;
+                uint32_t got_bytes = (rem_words < words_per_strip)
+                                   ? ((words_per_strip - rem_words) * 4U) : 0U;
+                uint32_t got_rows  = got_bytes / row_bytes;
+                if (got_rows > 0U && cur_y < h) {
+                    uint8_t cur_idx = ((st->CR & DMA_SxCR_CT) != 0U) ? 1U : 0U;
+                    uint8_t *buf = (cur_idx == 0U) ? strip0 : strip1;
+                    scb_invalidate_dcache_by_addr(buf, strip_bytes);
+                    for (uint32_t r = 0U; r < got_rows && cur_y < h; ++r) {
+                        imlib_stream_feed_row(&sctx, buf + (r * row_bytes), cur_y++);
+                    }
+                }
+                s_stream_last_done_cyc = dwt_cycles();
+                break;
+            }
+            if ((uint32_t)(board_millis() - t0) > timeout_ms) {
+                printf("  [STREAM TIMEOUT] %lux%lu done=%lu/%lu consumed=%lu ovr=%lu NDTR=%lu SR=0x%02lX RIS=0x%02lX\n",
+                       (unsigned long)w, (unsigned long)h,
+                       (unsigned long)s_stream_strips_done, (unsigned long)total_strips,
+                       (unsigned long)consumed_strips, (unsigned long)s_stream_overruns,
+                       (unsigned long)st->NDTR, (unsigned long)DCMI->SR, (unsigned long)DCMI->RIS);
+                DCMI->CR = 0U;
+                st->CR &= ~DMA_SxCR_EN;
+                s_stream_mode = 0U;
+                imlib_stream_abort(&sctx);
+                fb_alloc_free_till_mark();
+                return CSI_ERR_TIMEOUT;
+            }
+            __asm__ volatile("wfi");
+        }
+    }
+
+    DCMI->CR = 0U;
+    st->CR &= ~DMA_SxCR_EN;
+    s_stream_mode = 0U;
+
+    imlib_blob_stats_t bstats;
+    rc = imlib_stream_finish(&sctx, out_blobs, max_blobs, out_count, &bstats);
+    uint32_t cyc_end = dwt_cycles();
+
+    /* Free strip0 & strip1 cleanly */
+    fb_alloc_free_till_mark();
+    s_frame_seq++;
+
+    if (out_stats != NULL) {
+        out_stats->w               = w;
+        out_stats->h               = h;
+        out_stats->strip_lines     = strip_lines;
+        out_stats->strip_ram_bytes = strip_bytes * 2U;
+        out_stats->total_us        = dwt_cycles_to_us(cyc_end - cyc_start, board_sysclk_hz());
+        out_stats->post_frame_us   = (s_stream_last_done_cyc != 0U)
+                                   ? dwt_cycles_to_us(cyc_end - s_stream_last_done_cyc, board_sysclk_hz())
+                                   : 0U;
+        out_stats->overruns        = s_stream_overruns;
+    }
+
+    return (rc == IMLIB_OK) ? CSI_OK : CSI_ERR_INVALID;
+}
+
 const char *csi_get_backend_name(void) {
     return (s_chip_id == MT9M114_CHIP_ID_VAL)
          ? "openmv4-h7-r2-mt9m114 (DCMI + DMA2 + D-Cache)"
@@ -617,4 +1001,27 @@ uint32_t csi_get_vsync_count(void) {
 
 uint32_t csi_get_buffer_count(void) {
     return s_buf_count;
+}
+
+int csi_reg_read16(uint16_t reg, uint16_t *out_val) {
+    if (!s_csi_inited || out_val == NULL) {
+        return CSI_ERR_NOT_READY;
+    }
+    return (mt9m114_read16(s_i2c_addr, reg, out_val) == 0) ? CSI_OK : CSI_ERR_INVALID;
+}
+
+int csi_reg_write(uint16_t reg, uint16_t val, uint8_t bits) {
+    if (!s_csi_inited) {
+        return CSI_ERR_NOT_READY;
+    }
+    int rc = (bits == 8U) ? mt9m114_write8(reg, (uint8_t)(val & 0xFFU))
+                          : mt9m114_write16(reg, val);
+    return (rc == 0) ? CSI_OK : CSI_ERR_INVALID;
+}
+
+int csi_apply_config(void) {
+    if (!s_csi_inited) {
+        return CSI_ERR_NOT_READY;
+    }
+    return (mt9m114_apply_config_change() == 0) ? CSI_OK : CSI_ERR_TIMEOUT;
 }

@@ -1,6 +1,9 @@
 #include "board.h"
+#include "dwt_perf.h"
 #include "fb_alloc.h"
 #include "imlib.h"
+#include "imlib_dtcm.h"
+#include "lcd.h"
 #include "mem_layout.h"
 #include "mpy_runtime.h"
 #include "omv_csi.h"
@@ -126,10 +129,35 @@ static const char k_step4_and_step5_boot_script[] =
     "assert vblobs[0].rect() == (81, 97, 126, 94) and vblobs[0].pixels() == 11844\n"
     "assert vblobs[1].rect() == (401, 257, 158, 126) and vblobs[1].pixels() == 19908\n"
     "\n"
+    "# --- Step 7: Dual-Mode Vision (Mode A CIE Lab 1-Cycle LUT + Mode B Zero-FB Streaming) ---\n"
+    "import lcd\n"
+    "lcd.init()\n"
+    "csi.set_framesize(csi.QVGA)\n"
+    "csi.set_pixformat(csi.RGB565)\n"
+    "limg = csi.snapshot()\n"
+    "lab_th = [(30, 80, 40, 127, 20, 127), (50, 100, -128, -40, 30, 127)]\n"
+    "lab_blobs = limg.fused_find_blobs(lab_th, morph=image.MORPH_ERODE, lab=True)\n"
+    "print('[PY] Mode A CIE Lab Fused(ERODE):', lab_blobs[0].rect(), lab_blobs[1].rect())\n"
+    "assert len(lab_blobs) == 2\n"
+    "assert lab_blobs[0].rect() == (41, 49, 62, 46) and lab_blobs[0].code() == 1\n"
+    "assert lab_blobs[1].rect() == (201, 129, 78, 62) and lab_blobs[1].code() == 2\n"
+    "lcd.display(limg)\n"
+    "\n"
+    "sblobs = csi.stream_find_blobs(lab_th, pixformat=csi.RGB565, framesize=csi.QVGA, morph=image.MORPH_ERODE, lab=True)\n"
+    "st_qvga = csi.stream_stats()\n"
+    "print('[PY] Mode B QVGA Stream:', len(sblobs), 'blobs, strip_ram =', st_qvga['strip_ram_bytes'], 'B')\n"
+    "assert len(sblobs) == 2 and sblobs[0].rect() == (41, 49, 62, 46) and sblobs[1].rect() == (201, 129, 78, 62)\n"
+    "\n"
+    "hd_blobs = csi.stream_find_blobs([(60, 255)], pixformat=csi.GRAYSCALE, framesize=csi.HD, morph=image.MORPH_ERODE)\n"
+    "st_hd = csi.stream_stats()\n"
+    "print('[PY] Mode B HD 1280x720 Stream:', len(hd_blobs), 'blobs, strip_ram =', st_hd['strip_ram_bytes'], 'B')\n"
+    "assert len(hd_blobs) == 2 and st_hd['w'] == 1280 and st_hd['h'] == 720\n"
+    "\n"
     "csi.deinit()\n"
     "gc.collect()\n"
     "print('[PY] Post-GC gc.mem_free =', gc.mem_free(), 'B')\n"
-    "print('[PASS] Step6 Fused Pipeline & OpenMV Features OK')\n";
+    "print('[PASS] Step6 Fused Pipeline & OpenMV Features OK')\n"
+    "print('[PASS] Step7 Dual-Mode CIE Lab & Zero-FB Streaming OK')\n";
 #endif
 
 static void print_region(const char *name, const void *start, const void *end, const char *role) {
@@ -202,7 +230,7 @@ static int run_step0_self_checks(void) {
     free(small_ptr);
 
     volatile size_t forbidden_img_bytes = 128U * 1024U;
-    void *big_ptr = malloc(forbidden_img_bytes);
+    void * volatile big_ptr = malloc(forbidden_img_bytes);
     int big_rejected = (big_ptr == NULL);
     printf("  [CHECK] malloc(128 KB image) rejected by D2 cap: %s\n",
            big_rejected ? "YES" : "NO");
@@ -317,8 +345,9 @@ static int run_step2_virtual_csi_test(void) {
 
 #if defined(TARGET_STM32H7_HW)
 static void run_hw_live_camera_bringup(void) {
-    printf("\n=== OpenMV4 H7 R2 Real Hardware MT9M114 Bring-Up ===\n");
+    printf("\n=== OpenMV4 H7 R2 Real Hardware Dual-Mode Bring-Up ===\n");
     board_systick_init();
+    dwt_init();
 
     int rc = csi_init();
     printf("  csi_init() -> rc=%d, backend=%s\n", rc, csi_get_backend_name());
@@ -327,51 +356,170 @@ static void run_hw_live_camera_bringup(void) {
         return;
     }
 
+    /* Mode A: Regular Full-Frame QVGA RGB565 + 1-Cycle CIE Lab DTCM LUT */
     if (csi_set_pixformat(PIXFORMAT_RGB565) == CSI_OK &&
         csi_set_framesize(FRAMESIZE_QVGA) == CSI_OK) {
-        printf("  QVGA RGB565 buffers=%lu, fb_avail=%lu KB\n",
+        printf("  [Mode A] QVGA RGB565 buffers=%lu, fb_avail=%lu KB\n",
                (unsigned long)csi_get_buffer_count(),
                (unsigned long)(fb_avail() / 1024U));
 
-        for (uint32_t i = 0U; i < 3U; ++i) {
-            image_t img;
-            uint32_t t0 = board_millis();
-            rc = csi_snapshot(&img, 1000U);
-            uint32_t dt = board_millis() - t0;
-            if (rc == CSI_OK) {
-                imlib_statistics_t st;
-                (void)imlib_get_statistics(&img, NULL, &st);
-                printf("  [LIVE QVGA #%lu] %lux%lu (%lu KB) dt=%lums luma(min=%u mean=%u max=%u otsu=%u)\n",
-                       (unsigned long)(i + 1U),
-                       (unsigned long)img.w, (unsigned long)img.h,
-                       (unsigned long)(img.size / 1024U),
-                       (unsigned long)dt,
-                       (unsigned)st.min_val, (unsigned)st.mean,
-                       (unsigned)st.max_val, (unsigned)st.otsu_threshold);
-            } else {
-                printf("  [LIVE QVGA #%lu] csi_snapshot rc=%d\n", (unsigned long)(i + 1U), rc);
-                break;
-            }
-        }
-    }
-
-    if (csi_set_pixformat(PIXFORMAT_GRAYSCALE) == CSI_OK &&
-        csi_set_framesize(FRAMESIZE_VGA) == CSI_OK) {
-        image_t vga;
+        image_t img;
         uint32_t t0 = board_millis();
-        rc = csi_snapshot(&vga, 1000U);
+        rc = csi_snapshot(&img, 1000U);
         uint32_t dt = board_millis() - t0;
         if (rc == CSI_OK) {
             imlib_statistics_t st;
-            (void)imlib_get_statistics(&vga, NULL, &st);
-            printf("  [LIVE VGA  #1] %lux%lu (%lu KB) dt=%lums luma(min=%u mean=%u max=%u otsu=%u)\n",
-                   (unsigned long)vga.w, (unsigned long)vga.h,
-                   (unsigned long)(vga.size / 1024U),
-                   (unsigned long)dt,
+            (void)imlib_get_statistics(&img, NULL, &st);
+            printf("  [Mode A QVGA] %lux%lu (%lu KB) dt=%lums luma(min=%u mean=%u max=%u otsu=%u)\n",
+                   (unsigned long)img.w, (unsigned long)img.h,
+                   (unsigned long)(img.size / 1024U), (unsigned long)dt,
                    (unsigned)st.min_val, (unsigned)st.mean,
                    (unsigned)st.max_val, (unsigned)st.otsu_threshold);
-        } else {
-            printf("  [LIVE VGA  #1] csi_snapshot rc=%d\n", rc);
+
+            /* Benchmark Mode A 1-cycle CIE Lab LUT (Cold bake + Warm 1-cycle hit) */
+            const imlib_threshold_t lab_th[2] = {
+                IMLIB_THRESH_LAB(20, 85,  25, 127,  10, 127), /* Vivid Red   */
+                IMLIB_THRESH_LAB(20, 90, -128, -22, 10, 127), /* Vivid Green */
+            };
+            const imlib_pipeline_cfg_t lab_cfg = {
+                .lens_k1     = 0.0f,
+                .denoise_3x3 = 0U,
+                .morph_op    = IMLIB_MORPH_ERODE,
+                .min_pixels  = 32U,
+                .min_area    = 32U,
+                .color_space = IMLIB_CS_LAB,
+            };
+            imlib_blob_t blobs[8];
+            size_t cnt = 0U;
+            imlib_lut_cache_invalidate();
+            uint32_t c0 = dwt_cycles();
+            (void)imlib_fused_find_blobs(&img, lab_th, 2U, NULL, &lab_cfg, blobs, 8U, &cnt, NULL);
+            uint32_t cold_us = dwt_cycles_to_us(dwt_cycles() - c0, board_sysclk_hz());
+
+            uint32_t c1 = dwt_cycles();
+            (void)imlib_fused_find_blobs(&img, lab_th, 2U, NULL, &lab_cfg, blobs, 8U, &cnt, NULL);
+            uint32_t warm_us = dwt_cycles_to_us(dwt_cycles() - c1, board_sysclk_hz());
+            uint32_t fps = (warm_us > 0U) ? (1000000UL / warm_us) : 0U;
+            printf("  [Mode A CIE Lab] cold=%lu us (65536 LUT bake+detect), warm=%lu us (%lu FPS), blobs=%lu\n",
+                   (unsigned long)cold_us, (unsigned long)warm_us,
+                   (unsigned long)fps, (unsigned long)cnt);
+        }
+    }
+
+    /* Mode B: Zero-Framebuffer DCMI Line-Streaming (QVGA RGB565, VGA RGB565, HD 720p Gray!) */
+    {
+        const imlib_threshold_t lab_th[2] = {
+            IMLIB_THRESH_LAB(20, 85,  25, 127,  10, 127),
+            IMLIB_THRESH_LAB(20, 90, -128, -22, 10, 127),
+        };
+        const imlib_threshold_t bright_th[1] = { IMLIB_THRESH_GRAY(140U, 255U) };
+        imlib_blob_t sblobs[8];
+        size_t scnt = 0U;
+        csi_stream_stats_t sst;
+
+        rc = csi_stream_find_blobs(PIXFORMAT_RGB565, FRAMESIZE_QVGA, lab_th, 2U,
+                                   IMLIB_CS_LAB, IMLIB_MORPH_ERODE, 32U, 32U,
+                                   sblobs, 8U, &scnt, &sst, 1000U);
+        printf("  [Mode B QVGA RGB565 Lab] rc=%d ram=%lu KB total=%lu us post_frame=%lu us ovr=%lu blobs=%lu\n",
+               rc, (unsigned long)(sst.strip_ram_bytes / 1024U),
+               (unsigned long)sst.total_us, (unsigned long)sst.post_frame_us,
+               (unsigned long)sst.overruns, (unsigned long)scnt);
+
+        rc = csi_stream_find_blobs(PIXFORMAT_RGB565, FRAMESIZE_VGA, lab_th, 2U,
+                                   IMLIB_CS_LAB, IMLIB_MORPH_ERODE, 64U, 64U,
+                                   sblobs, 8U, &scnt, &sst, 1000U);
+        printf("  [Mode B VGA  RGB565 Lab] rc=%d ram=%lu KB (vs 614 KB FB!) total=%lu us post_frame=%lu us ovr=%lu blobs=%lu\n",
+               rc, (unsigned long)(sst.strip_ram_bytes / 1024U),
+               (unsigned long)sst.total_us, (unsigned long)sst.post_frame_us,
+               (unsigned long)sst.overruns, (unsigned long)scnt);
+
+        rc = csi_stream_find_blobs(PIXFORMAT_GRAYSCALE, FRAMESIZE_HD, bright_th, 1U,
+                                   IMLIB_CS_RGB, IMLIB_MORPH_ERODE, 128U, 128U,
+                                   sblobs, 8U, &scnt, &sst, 1500U);
+        printf("  [Mode B HD 1280x720 Y8 ] rc=%d ram=%lu KB (vs 921 KB FB!) total=%lu us post_frame=%lu us ovr=%lu blobs=%lu\n",
+               rc, (unsigned long)(sst.strip_ram_bytes / 1024U),
+               (unsigned long)sst.total_us, (unsigned long)sst.post_frame_us,
+               (unsigned long)sst.overruns, (unsigned long)scnt);
+    }
+
+    csi_deinit();
+}
+
+/* Standalone Pocket Camera Live Preview (1.8" ST7735 LCD + 1-Cycle CIE Lab Tracker).
+ * Instantly exits into interactive MicroPython REPL if ANY byte arrives on USART3! */
+static void run_hw_standalone_lcd_preview(void) {
+    printf("\n=== Standalone 1.8\" ST7735 LCD Live Preview (Press Ctrl-C for REPL) ===\n");
+    (void)lcd_init(1U, 0); /* Full-screen Landscape 160x128 (0x60; sensor outputs upright via HMIRROR|VFLIP!) */
+
+    if (csi_init() != CSI_OK ||
+        csi_set_pixformat(PIXFORMAT_RGB565) != CSI_OK ||
+        csi_set_framesize(FRAMESIZE_QVGA) != CSI_OK) {
+        printf("  [WARN] Camera init failed; dropping directly into REPL\n");
+        return;
+    }
+
+    const imlib_threshold_t lab_th[3] = {
+        IMLIB_THRESH_LAB(20, 85,  22, 127,    8, 127), /* Class 1: Vivid Red   -> Yellow box  */
+        IMLIB_THRESH_LAB(20, 90, -128, -20,   8, 127), /* Class 2: Vivid Green -> Cyan box    */
+        IMLIB_THRESH_LAB(15, 85, -25,  40, -128, -18), /* Class 3: Vivid Blue  -> Magenta box */
+    };
+    const imlib_pipeline_cfg_t lab_cfg = {
+        .lens_k1     = 0.0f,
+        .denoise_3x3 = 0U,
+        .morph_op    = IMLIB_MORPH_ERODE,
+        .min_pixels  = 48U,
+        .min_area    = 48U,
+        .color_space = IMLIB_CS_LAB,
+    };
+
+    uint32_t frames = 0U;
+    uint32_t last_log_ms = board_millis();
+
+    /* Flush any power-on noise bytes on floating USART3_RX (P5) when CH343P is unplugged */
+    while (board_uart_try_getc() >= 0) {
+    }
+
+    for (;;) {
+        /* Break into MicroPython REPL ONLY on explicit Ctrl-C (0x03), never on floating RX noise! */
+        int ch = board_uart_try_getc();
+        if (ch == 0x03) {
+            printf("\n  [PREVIEW] Ctrl-C received -> entering MicroPython REPL\n");
+            break;
+        }
+
+        image_t img;
+        if (csi_snapshot(&img, 500U) != CSI_OK) {
+            continue;
+        }
+
+        imlib_blob_t blobs[8];
+        size_t count = 0U;
+        uint32_t c0 = dwt_cycles();
+        (void)imlib_fused_find_blobs(&img, lab_th, 3U, NULL, &lab_cfg, blobs, 8U, &count, NULL);
+        uint32_t alg_us = dwt_cycles_to_us(dwt_cycles() - c0, board_sysclk_hz());
+
+        /* Draw thick 2-pixel bounding boxes & centroid crosshairs on detected Lab blobs */
+        for (size_t i = 0U; i < count; ++i) {
+            uint16_t color = (blobs[i].code & 1U) ? 0xFFE0U
+                           : ((blobs[i].code & 2U) ? 0x07FFU : 0xF81FU);
+            (void)imlib_draw_rectangle(&img, blobs[i].x, blobs[i].y, blobs[i].w, blobs[i].h, color);
+            if (blobs[i].w > 2U && blobs[i].h > 2U) {
+                (void)imlib_draw_rectangle(&img,
+                                           (uint16_t)(blobs[i].x + 1U), (uint16_t)(blobs[i].y + 1U),
+                                           (uint16_t)(blobs[i].w - 2U), (uint16_t)(blobs[i].h - 2U),
+                                           color);
+            }
+            (void)imlib_draw_cross(&img, blobs[i].cx, blobs[i].cy, 6U, 0xFFFFU);
+        }
+
+        (void)lcd_display_image(&img);
+        frames++;
+
+        uint32_t now = board_millis();
+        if (frames == 1U || (uint32_t)(now - last_log_ms) >= 3000U) {
+            printf("  [LIVE LCD] frames=%lu alg=%lu us blobs=%lu (send Ctrl-C for REPL)\n",
+                   (unsigned long)frames, (unsigned long)alg_us, (unsigned long)count);
+            last_log_ms = now;
         }
     }
 
@@ -409,9 +557,10 @@ int main(void) {
     (void)test_memory();
 
 #if defined(TARGET_STM32H7_HW)
-    /* Real silicon bring-up: MT9M114 live capture + apples-to-apples 480 MHz DWT benchmark */
+    /* Real silicon bring-up: Mode A CIE Lab + Mode B Zero-FB Streaming + Live LCD Preview */
     run_hw_live_camera_bringup();
     run_imlib_benchmarks();
+    run_hw_standalone_lcd_preview();
     printf("\n=== OpenMV4 H7 R2 MicroPython REPL Ready (USART3 P4/P5 @ 921600) ===\n");
     mpy_runtime_init();
 #else

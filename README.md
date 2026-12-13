@@ -1,13 +1,13 @@
 <div align="center">
 
-# minorCV
+# awesome-miniCV
 
 **极致压榨 Cortex-M7 硬件红利的轻量类 OpenMV 嵌入式视觉固件框架**
 
-*Zero-HAL Bare-Metal STM32H743 · Single-Pass Fused Vision Pipeline · ARMv7E-M SIMD · 480 MHz ITCM/DTCM · Embedded MicroPython · Renode CI · Desktop Studio*
+*Zero-HAL Bare-Metal STM32H743 · Dual-Mode (64 KB DTCM 1-Cycle CIE Lab + Zero-FB 720p Line-Streaming) · ARMv7E-M SIMD · 480 MHz ITCM/DTCM · 1.8" ST7735 15 MHz LCD · Embedded MicroPython · Renode CI · Live Web & Desktop Studio*
 
 [![Platform](https://img.shields.io/badge/Hardware%20Verified-OpenMV4%20H7%20R2%20%40%20480MHz-03234B?style=for-the-badge&logo=stmicroelectronics)](ports/stm32h7/)
-[![Resolution](https://img.shields.io/badge/Live%20MT9M114-QVGA%20RGB565%20%26%20VGA%20Gray-1565C0?style=for-the-badge)](ports/stm32h7/stm32_csi.c)
+[![Dual-Mode](https://img.shields.io/badge/Dual--Mode-Lab%20818%20FPS%20%7C%20Zero--FB%20720p-1565C0?style=for-the-badge)](ports/stm32h7/stm32_csi.c)
 [![Runtime](https://img.shields.io/badge/Runtime-MicroPython%20Zero--Copy-2B2728?style=for-the-badge&logo=python)](modules/)
 [![Simulation](https://img.shields.io/badge/Sim-Renode%201.17%20CI%20Verified-00A86B?style=for-the-badge)](sim/)
 [![Speedup](https://img.shields.io/badge/Real%20Silicon%20vs%20OpenMV%20v4.8.1-13.6x%20Faster-E53935?style=for-the-badge)](lib/imlib/pipeline.c)
@@ -16,14 +16,19 @@
 
 ---
 
-## 为什么做 `minorCV`？
+## 为什么做 `awesome-miniCV`？
 
 传统嵌入式视觉开发长期面临三个痛点：
 1. **黑盒庞大**：官方全功能固件动辄数十万行代码与层层 HAL 封装，想改一行内存模型或定制一条算子链路无从下手；
 2. **内存带宽墙**：在 STM32H7 上，传统视觉脚本连写 `去畸变 → 滤波 → 二值化 → 腐蚀 → 找色块`，哪怕每步都是 C，也要把整帧 150 KB 图像在 AXI SRAM 上反复读写 5 遍，把 **16 KB L1 D-Cache 彻底冲刷干净**；
 3. **无板寸步难行**：没有开发板和摄像头就无法验证链接脚本、中断队列、视觉算法与上位机协议。
 
-**`minorCV` 用不到 1 万行干净透明的纯 C / 汇编核心代码，从启动向量表 `Reset_Handler` 到 MicroPython REPL 与桌面端上位机，一次性打穿全栈：**
+**`awesome-miniCV` 用不到 1 万行干净透明的纯 C / 汇编核心代码，从启动向量表 `Reset_Handler` 到 MicroPython REPL、1.8" 掌机 LCD 实时取景与浏览器/桌面端上位机，一次性打穿全栈：**
+
+- **双模式物理极限架构（Dual-Mode Switching）**：
+  - **Mode A（64 KB DTCM 1-Cycle CIE Lab 查表 + 单遍融合流水线）**：全 65,536 色 RGB565→CIE Lab 预烘焙进零等待 DTCM，单条 `LDRB` 完成每像素 Lab 分类，实硅 QVGA `320×240` CIE Lab 融合腐蚀找色块高达 **`1,222 μs`（818 FPS）**；
+  - **Mode B（零帧缓冲 DCMI + DMA2 双缓冲行流 `csi.stream_find_blobs`）**：彻底抛弃整帧缓冲，仅用 **10–20 KB 乒乓条带**在 DMA 采图同时并行计算——在无外挂 SDRAM 的 STM32H743 上直接跑通 **QVGA RGB565 Lab（10 KB RAM, `post_frame=50 μs`, `ovr=0`）**、**VGA 640×480 RGB565 Lab（20 KB vs 614 KB FB, `ovr=0`）** 与 **HD 1280×720 灰度（20 KB vs 921 KB FB, `9.0 ms/帧`, `ovr=0`）**！
+- **完整 MT9M114 ISP + 1.8" SPI2 15 MHz ST7735 脱机掌机预览**：内置 onsemi Errata 1/2 修复、3×3 AWB CCM 色彩矩阵、动态分辨率同步 5×5 AE 统计窗口与硬件正像 (`HMIRROR|VFLIP`)，开机即在 1.8" ST7735 LCD 上以 15 MHz SPI2 实时全屏彩色预览 + 红/绿/蓝三色 CIE Lab 目标框追踪，同时提供纯标准库浏览器实时验收台 [tools/live_web.py](tools/live_web.py) 与无损抓图工具 [tools/grab_frame.py](tools/grab_frame.py)。
 
 - **硬核零依赖裸机底座**： Cortex-M7 启动汇编、分域链接脚本、寄存器映射、I/D-Cache + MPU、DWT 周期计数与 DMA1 环形串口，**0 行 STM32Cube HAL，0 次 `malloc` 分配大图像**。
 - **单遍流式融合视觉算子（Single-Pass Fused Operator）**：把 `[径向去畸变] → [64 KB DTCM 1 周期直接查表二值化] → [32 像素/指令位压缩形态学腐蚀·膨胀·开运算] → [硬件 RBIT/CLZ 跳边 RLE + 并查集找色块]` 融进**单遍行流式流水线**——**整帧只读 AXI SRAM 1 遍、0 写回原图**，单条 32 位 `AND/OR` 指令同时腐蚀 **32 像素**。

@@ -24,7 +24,7 @@
 
 #define PIPE_MAX_LABELS      (512U)
 #define PIPE_MAX_THRESH      (8U)
-#define PIPE_BITPACK_MAX_RW  (1024U)
+#define PIPE_BITPACK_MAX_RW  (1280U)
 #define PIPE_BITPACK_MAX_W   (PIPE_BITPACK_MAX_RW / 32U)
 
 typedef struct {
@@ -740,14 +740,21 @@ MEM_SECTION_ITCM int imlib_fused_find_blobs(
         .morph_op    = IMLIB_MORPH_NONE,
         .min_pixels  = 16U,
         .min_area    = 16U,
+        .color_space = IMLIB_CS_RGB,
     };
     if (cfg != NULL) {
         local_cfg = *cfg;
     }
 
+    if (local_cfg.color_space == IMLIB_CS_LAB && img->pixfmt != PIXFORMAT_RGB565) {
+        return IMLIB_ERR_INVALID;
+    }
+
     const uint8_t *lut = (img->pixfmt == PIXFORMAT_GRAYSCALE)
                        ? imlib_prepare_gray_lut8(thresholds, num_thresholds)
-                       : imlib_prepare_rgb565_lut8(thresholds, num_thresholds);
+                       : ((local_cfg.color_space == IMLIB_CS_LAB)
+                              ? imlib_prepare_rgb565_lab_lut8(thresholds, num_thresholds)
+                              : imlib_prepare_rgb565_lut8(thresholds, num_thresholds));
 
     const uint32_t rw           = r.w;
     const uint32_t rh           = r.h;
@@ -970,4 +977,248 @@ MEM_SECTION_ITCM int imlib_fused_find_blobs(
     }
 
     return IMLIB_OK;
+}
+
+/* ============================================================================
+ * Mode B: Zero-Framebuffer Incremental Line-Streaming Engine
+ *
+ * Feeds live DCMI DMA ping-pong strips directly into the 1-cycle DTCM LUT +
+ * 32-pixel bit-packed morph + hardware RBIT+CLZ CTZ RLE engine (up to 1280 px).
+ * ============================================================================ */
+
+int imlib_stream_begin(
+    imlib_stream_ctx_t      *ctx,
+    uint32_t                 w,
+    uint32_t                 h,
+    pixformat_t              pixfmt,
+    const imlib_threshold_t *thresholds,
+    size_t                   num_thresholds,
+    imlib_color_space_t      color_space,
+    imlib_morph_op_t         morph_op,
+    uint32_t                 min_pixels,
+    uint32_t                 min_area
+) {
+    if (ctx == NULL || w == 0U || h == 0U || w > PIPE_BITPACK_MAX_RW ||
+        thresholds == NULL || num_thresholds == 0U || num_thresholds > PIPE_MAX_THRESH) {
+        return IMLIB_ERR_INVALID;
+    }
+    if (pixfmt != PIXFORMAT_GRAYSCALE && pixfmt != PIXFORMAT_RGB565) {
+        return IMLIB_ERR_UNSUPPORTED;
+    }
+    if (color_space == IMLIB_CS_LAB && pixfmt != PIXFORMAT_RGB565) {
+        return IMLIB_ERR_INVALID;
+    }
+    if (morph_op == IMLIB_MORPH_OPEN) {
+        morph_op = IMLIB_MORPH_ERODE; /* Stream ring uses 5 DTCM slots (NONE/ERODE/DILATE) */
+    }
+
+    const uint32_t nwords     = (w + 31U) >> 5;
+    const size_t   slot_words = num_thresholds * (size_t)nwords;
+    if ((5U * slot_words * sizeof(uint32_t)) > IMLIB_DTCM_SCRATCH_BYTES) {
+        return IMLIB_ERR_NOMEM;
+    }
+
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->lut = (pixfmt == PIXFORMAT_GRAYSCALE)
+             ? imlib_prepare_gray_lut8(thresholds, num_thresholds)
+             : ((color_space == IMLIB_CS_LAB)
+                    ? imlib_prepare_rgb565_lab_lut8(thresholds, num_thresholds)
+                    : imlib_prepare_rgb565_lut8(thresholds, num_thresholds));
+
+    const size_t max_row_runs = ((size_t)w / 2U) + 2U;
+    ctx->fb_used_before = fb_alloc_get_used();
+    fb_alloc_reset_peak();
+    if (fb_alloc_mark() != 0) {
+        return IMLIB_ERR_NOMEM;
+    }
+
+    ctx->rle_prev_runs = fb_alloc(max_row_runs * sizeof(pipe_run_t));
+    ctx->rle_curr_runs = fb_alloc(max_row_runs * sizeof(pipe_run_t));
+    ctx->rle_parent    = (uint16_t *)fb_alloc(PIPE_MAX_LABELS * sizeof(uint16_t));
+    ctx->rle_acc       = fb_alloc(PIPE_MAX_LABELS * sizeof(pipe_acc_t));
+    if (ctx->rle_prev_runs == NULL || ctx->rle_curr_runs == NULL ||
+        ctx->rle_parent == NULL || ctx->rle_acc == NULL) {
+        fb_alloc_free_till_mark();
+        return IMLIB_ERR_NOMEM;
+    }
+
+    ctx->rle_parent[0]    = 0U;
+    ctx->rle_max_row_runs = max_row_runs;
+    ctx->rle_prev_count   = 0U;
+    ctx->rle_next_label   = 1U;
+    ctx->rle_runs_total   = 0U;
+    ctx->w                = w;
+    ctx->h                = h;
+    ctx->pixfmt           = pixfmt;
+    ctx->nplanes          = num_thresholds;
+    ctx->nwords           = nwords;
+    ctx->slot_words       = slot_words;
+    ctx->morph_op         = morph_op;
+    ctx->min_pixels       = (min_pixels > 0U) ? min_pixels : 1U;
+    ctx->min_area         = (min_area > 0U) ? min_area : 1U;
+    ctx->ring_i0          = 0U;
+    ctx->ring_i1          = 1U;
+    ctx->ring_i2          = 2U;
+    ctx->rows_fed         = 0U;
+    ctx->active           = 1U;
+    return IMLIB_OK;
+}
+
+void imlib_stream_feed_row(
+    imlib_stream_ctx_t *ctx,
+    const void         *row_pixels,
+    uint32_t            y
+) {
+    if (ctx == NULL || !ctx->active || row_pixels == NULL || y >= ctx->h) {
+        return;
+    }
+
+    /* Zero-copy 1-row image_t alias pointing directly at the DMA strip scanline */
+    image_t row_img = {
+        .w      = ctx->w,
+        .h      = 1U,
+        .pixfmt = ctx->pixfmt,
+        .size   = 0U,
+        .data   = (uint8_t *)(uintptr_t)row_pixels,
+    };
+
+    pipe_rle_ctx_t rle = {
+        .prev_runs    = (pipe_run_t *)ctx->rle_prev_runs,
+        .curr_runs    = (pipe_run_t *)ctx->rle_curr_runs,
+        .parent       = ctx->rle_parent,
+        .acc          = (pipe_acc_t *)ctx->rle_acc,
+        .max_row_runs = ctx->rle_max_row_runs,
+        .prev_count   = ctx->rle_prev_count,
+        .next_label   = ctx->rle_next_label,
+        .runs_total   = ctx->rle_runs_total,
+        .x_offset     = 0U,
+    };
+
+    uint32_t *dtcm_u32 = (uint32_t *)(void *)g_imlib_dtcm_scratch;
+    uint32_t *raw_tmp  = &dtcm_u32[0U * ctx->slot_words];
+    uint32_t *h_in[3]  = {
+        &dtcm_u32[1U * ctx->slot_words],
+        &dtcm_u32[2U * ctx->slot_words],
+        &dtcm_u32[3U * ctx->slot_words]
+    };
+    uint32_t *row_out  = &dtcm_u32[4U * ctx->slot_words];
+
+    const int need_morph = (ctx->morph_op != IMLIB_MORPH_NONE) && (ctx->w >= 3U && ctx->h >= 3U);
+
+    if (!need_morph) {
+        pipe_ingest_bitpacked_row(&row_img, ctx->lut, 0U, 0U, ctx->w, ctx->nplanes, ctx->nwords, 0.0f, row_out);
+        pipe_consume_bitpacked_row(&rle, row_out, ctx->nplanes, ctx->nwords, ctx->w, y);
+    } else {
+        const int is_dilate = (ctx->morph_op == IMLIB_MORPH_DILATE) ? 1 : 0;
+        pipe_ingest_bitpacked_row(&row_img, ctx->lut, 0U, 0U, ctx->w, ctx->nplanes, ctx->nwords, 0.0f, raw_tmp);
+
+        if (y == 0U) {
+            pipe_consume_bitpacked_row(&rle, raw_tmp, ctx->nplanes, ctx->nwords, ctx->w, 0U);
+            pipe_bitpack_horiz(raw_tmp, h_in[0], &ctx->bl[0], &ctx->br[0], ctx->nplanes, ctx->nwords, ctx->w, is_dilate);
+        } else if (y == 1U) {
+            pipe_bitpack_horiz(raw_tmp, h_in[1], &ctx->bl[1], &ctx->br[1], ctx->nplanes, ctx->nwords, ctx->w, is_dilate);
+        } else {
+            pipe_bitpack_horiz(raw_tmp, h_in[ctx->ring_i2], &ctx->bl[ctx->ring_i2], &ctx->br[ctx->ring_i2],
+                               ctx->nplanes, ctx->nwords, ctx->w, is_dilate);
+            pipe_bitpack_vert(h_in[ctx->ring_i0], h_in[ctx->ring_i1], h_in[ctx->ring_i2],
+                              ctx->bl[ctx->ring_i1], ctx->br[ctx->ring_i1],
+                              row_out, ctx->nplanes, ctx->nwords, ctx->w, is_dilate);
+            pipe_consume_bitpacked_row(&rle, row_out, ctx->nplanes, ctx->nwords, ctx->w, y - 1U);
+
+            uint32_t old0 = ctx->ring_i0;
+            ctx->ring_i0  = ctx->ring_i1;
+            ctx->ring_i1  = ctx->ring_i2;
+            ctx->ring_i2  = old0;
+
+            if (y == (ctx->h - 1U)) {
+                pipe_consume_bitpacked_row(&rle, raw_tmp, ctx->nplanes, ctx->nwords, ctx->w, y);
+            }
+        }
+    }
+
+    ctx->rle_prev_runs  = rle.prev_runs;
+    ctx->rle_curr_runs  = rle.curr_runs;
+    ctx->rle_prev_count = rle.prev_count;
+    ctx->rle_next_label = rle.next_label;
+    ctx->rle_runs_total = rle.runs_total;
+    ctx->rows_fed++;
+}
+
+int imlib_stream_finish(
+    imlib_stream_ctx_t *ctx,
+    imlib_blob_t       *out_blobs,
+    size_t              max_blobs,
+    size_t             *out_count,
+    imlib_blob_stats_t *out_stats
+) {
+    if (out_count != NULL) { *out_count = 0U; }
+    if (out_stats != NULL) { memset(out_stats, 0, sizeof(*out_stats)); }
+    if (ctx == NULL || !ctx->active || out_blobs == NULL || max_blobs == 0U || out_count == NULL) {
+        return IMLIB_ERR_INVALID;
+    }
+
+    uint16_t   *parent = ctx->rle_parent;
+    pipe_acc_t *acc    = (pipe_acc_t *)ctx->rle_acc;
+
+    for (uint16_t lbl = 1U; lbl < ctx->rle_next_label; ++lbl) {
+        uint16_t root = pipe_uf_find(parent, lbl);
+        if (root != lbl && acc[lbl].pixels > 0U) {
+            pipe_acc_t *d = &acc[root];
+            const pipe_acc_t *s = &acc[lbl];
+            if (s->min_x < d->min_x) { d->min_x = s->min_x; }
+            if (s->min_y < d->min_y) { d->min_y = s->min_y; }
+            if (s->max_x > d->max_x) { d->max_x = s->max_x; }
+            if (s->max_y > d->max_y) { d->max_y = s->max_y; }
+            d->code   |= s->code;
+            d->pixels += s->pixels;
+            d->sum_x  += s->sum_x;
+            d->sum_y  += s->sum_y;
+            acc[lbl].pixels = 0U;
+        }
+    }
+
+    size_t found = 0U;
+    for (uint16_t lbl = 1U; lbl < ctx->rle_next_label; ++lbl) {
+        const pipe_acc_t *a = &acc[lbl];
+        if (a->pixels == 0U) { continue; }
+        uint16_t bw   = (uint16_t)(a->max_x - a->min_x + 1U);
+        uint16_t bh   = (uint16_t)(a->max_y - a->min_y + 1U);
+        uint32_t area = (uint32_t)bw * (uint32_t)bh;
+
+        if (a->pixels >= ctx->min_pixels && area >= ctx->min_area && found < max_blobs) {
+            out_blobs[found].x      = a->min_x;
+            out_blobs[found].y      = a->min_y;
+            out_blobs[found].w      = bw;
+            out_blobs[found].h      = bh;
+            out_blobs[found].cx     = (uint16_t)(a->sum_x / a->pixels);
+            out_blobs[found].cy     = (uint16_t)(a->sum_y / a->pixels);
+            out_blobs[found].pixels = a->pixels;
+            out_blobs[found].code   = a->code;
+            found++;
+        }
+    }
+
+    pipe_sort_blobs(out_blobs, found);
+    *out_count = found;
+
+    size_t peak_used = fb_alloc_get_peak_used();
+    fb_alloc_free_till_mark();
+    size_t used_after = fb_alloc_get_used();
+    ctx->active = 0U;
+
+    if (out_stats != NULL) {
+        out_stats->fb_alloc_peak_bytes   = (peak_used > ctx->fb_used_before) ? (peak_used - ctx->fb_used_before) : 0U;
+        out_stats->fb_alloc_leaked_bytes = (used_after > ctx->fb_used_before) ? (used_after - ctx->fb_used_before) : 0U;
+        out_stats->runs_processed        = ctx->rle_runs_total;
+        out_stats->labels_created        = (uint32_t)(ctx->rle_next_label - 1U);
+    }
+
+    return IMLIB_OK;
+}
+
+void imlib_stream_abort(imlib_stream_ctx_t *ctx) {
+    if (ctx != NULL && ctx->active) {
+        fb_alloc_free_till_mark();
+        ctx->active = 0U;
+    }
 }

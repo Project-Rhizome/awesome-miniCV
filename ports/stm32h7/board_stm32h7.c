@@ -89,16 +89,12 @@ static void board_rgb_led_init(void) {
     GPIOC->MODER  &= ~((3UL << 0) | (3UL << 2) | (3UL << 4));
     GPIOC->MODER  |=  ((1UL << 0) | (1UL << 2) | (1UL << 4));
     GPIOC->OTYPER &= ~((1UL << 0) | (1UL << 1) | (1UL << 2));
-    /* All OFF initially (active-low -> set high), then Blue ON to indicate 480 MHz boot */
+    /* All OFF initially (active-low -> set high), brief Blue pulse during early boot only */
     GPIOC->BSRR    = (1UL << 0) | (1UL << 1) | (1UL << (2 + 16));
 }
 
-static inline void board_led_green_toggle(void) {
-    if ((GPIOC->ODR & (1UL << 1)) != 0U) {
-        GPIOC->BSRR = (1UL << (1 + 16)); /* ON (low) */
-    } else {
-        GPIOC->BSRR = (1UL << 1);        /* OFF (high) */
-    }
+static inline void board_leds_off(void) {
+    GPIOC->BSRR = (1UL << 0) | (1UL << 1) | (1UL << 2); /* Active-low: HIGH = ALL OFF */
 }
 #endif
 
@@ -168,6 +164,7 @@ void board_early_init(void) {
         uint32_t boot_pc = vt[1];
         *(volatile uint32_t *)0xE000ED08UL = STM32H7_ROM_DFU_VT; /* SCB->VTOR */
         __asm__ volatile(
+            "cpsie i\n"
             "msr msp, %0\n"
             "bx  %1\n"
             :: "r"(boot_sp), "r"(boot_pc) : "memory"
@@ -215,9 +212,10 @@ void board_early_init(void) {
                    | RCC_PLLCFGR_DIVQ1EN
                    | RCC_PLLCFGR_DIVR1EN;
 
+    /* PLL1: VCO = 960 MHz -> P = 480 MHz (SYSCLK), Q = 120 MHz (SPI123 <= 200 MHz!), R = 480 MHz */
     RCC->PLL1DIVR = ((HW_PLL1_N - 1UL) << 0)
                   | ((2UL       - 1UL) << 9)
-                  | ((4UL       - 1UL) << 16)
+                  | ((8UL       - 1UL) << 16)
                   | ((2UL       - 1UL) << 24);
 
     RCC->CR |= RCC_CR_PLL1ON;
@@ -299,7 +297,7 @@ void board_init(void) {
     /* Configure Console USART with DMA TX + RX enabled */
     CONSOLE_USART->CR1 = 0U;
     CONSOLE_USART->CR2 = 0U;
-    CONSOLE_USART->CR3 = USART_CR3_DMAT | USART_CR3_DMAR;
+    CONSOLE_USART->CR3 = USART_CR3_DMAT | USART_CR3_DMAR | USART_CR3_OVRDIS;
     CONSOLE_USART->BRR = (HW_APB_UART_CLK_HZ + (HW_CONSOLE_BAUD / 2U)) / HW_CONSOLE_BAUD;
     CONSOLE_USART->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_UE;
 }
@@ -309,12 +307,20 @@ void board_uart_putc(char c) {
     board_uart_write_raw(&byte, 1U);
 }
 
+int board_uart_try_getc(void) {
+    uint16_t rx_head = (uint16_t)((UART_RX_RING_SIZE - (uint16_t)DMA1->STREAM[1].NDTR) % UART_RX_RING_SIZE);
+    if (rx_head != s_rx_tail) {
+        int ch = (int)s_uart_rx_ring[s_rx_tail];
+        s_rx_tail = (uint16_t)((s_rx_tail + 1U) % UART_RX_RING_SIZE);
+        return ch;
+    }
+    return -1;
+}
+
 int board_uart_getc(void) {
     for (;;) {
-        uint16_t rx_head = (uint16_t)((UART_RX_RING_SIZE - (uint16_t)DMA1->STREAM[1].NDTR) % UART_RX_RING_SIZE);
-        if (rx_head != s_rx_tail) {
-            int ch = (int)s_uart_rx_ring[s_rx_tail];
-            s_rx_tail = (uint16_t)((s_rx_tail + 1U) % UART_RX_RING_SIZE);
+        int ch = board_uart_try_getc();
+        if (ch >= 0) {
             return ch;
         }
         __asm__ volatile("wfi");
@@ -401,8 +407,10 @@ void board_set_systick_callback(board_systick_cb_t cb) {
 void SysTick_Handler(void) {
     uint32_t now = ++s_tick_ms;
 #if BOARD_OPENMV_H7_R2
-    if ((now % 500U) == 0U) {
-        board_led_green_toggle();
+    /* Turn OFF onboard RGB LEDs after 150 ms boot indicator so bright blue/green
+     * light right next to the M12 lens NEVER glares into the MT9M114 sensor! */
+    if (now == 150U) {
+        board_leds_off();
     }
 #endif
     board_systick_cb_t cb = s_systick_cb;

@@ -31,10 +31,21 @@ typedef struct {
     uint16_t h;
 } imlib_roi_t;
 
+/* Color space for 6-tuple RGB565 thresholds:
+ *   - IMLIB_CS_RGB: R=[0..255], G=[0..255], B=[0..255]
+ *   - IMLIB_CS_LAB: CIE Lab D65 (OpenMV-compatible):
+ *                   L=[0..100], a=[-128..127], b=[-128..127]
+ *                   (stored as uint8_t bit-patterns of int8_t in min0..max2) */
+typedef enum {
+    IMLIB_CS_RGB = 0,
+    IMLIB_CS_LAB = 1,
+} imlib_color_space_t;
+
 /* Color / luminance threshold specification:
  *   - PIXFORMAT_GRAYSCALE: uses [min0, max0] in 0..255
- *   - PIXFORMAT_RGB565:    uses R=[min0, max0], G=[min1, max1], B=[min2, max2]
- *                          expanded to full 8-bit 0..255 channels */
+ *   - PIXFORMAT_RGB565 (RGB): R=[min0, max0], G=[min1, max1], B=[min2, max2] in 0..255
+ *   - PIXFORMAT_RGB565 (LAB): L=[min0, max0] in 0..100, a=[min1, max1] & b=[min2, max2]
+ *                             stored as (uint8_t)(int8_t) in -128..127 */
 typedef struct {
     uint8_t min0;
     uint8_t max0;
@@ -49,6 +60,13 @@ typedef struct {
 
 #define IMLIB_THRESH_RGB(r_lo, r_hi, g_lo, g_hi, b_lo, b_hi) \
     ((imlib_threshold_t){ (r_lo), (r_hi), (g_lo), (g_hi), (b_lo), (b_hi) })
+
+#define IMLIB_THRESH_LAB(l_lo, l_hi, a_lo, a_hi, b_lo, b_hi) \
+    ((imlib_threshold_t){ \
+        (uint8_t)(int8_t)(l_lo), (uint8_t)(int8_t)(l_hi), \
+        (uint8_t)(int8_t)(a_lo), (uint8_t)(int8_t)(a_hi), \
+        (uint8_t)(int8_t)(b_lo), (uint8_t)(int8_t)(b_hi)  \
+    })
 
 /* Connected-component blob descriptor */
 typedef struct {
@@ -121,7 +139,23 @@ static inline uint8_t imlib_rgb565_to_luma(uint16_t px) {
 }
 
 /* Single-pass RLE + Union-Find threshold segmentation & connected-component
- * blob detector (optional ROI; NULL = full frame). */
+ * blob detector with selectable color space (IMLIB_CS_RGB or IMLIB_CS_LAB). */
+int imlib_find_blobs_roi_ex(
+    const image_t           *img,
+    const imlib_threshold_t *thresholds,
+    size_t                   num_thresholds,
+    imlib_color_space_t      color_space,
+    uint32_t                 min_pixels,
+    uint32_t                 min_area,
+    const imlib_roi_t       *roi,
+    imlib_blob_t            *out_blobs,
+    size_t                   max_blobs,
+    size_t                  *out_count,
+    imlib_blob_stats_t      *out_stats
+);
+
+/* Single-pass RLE + Union-Find threshold segmentation & connected-component
+ * blob detector (optional ROI; NULL = full frame, RGB/Grayscale). */
 int imlib_find_blobs_roi(
     const image_t           *img,
     const imlib_threshold_t *thresholds,
@@ -240,11 +274,12 @@ typedef enum {
 } imlib_morph_op_t;
 
 typedef struct {
-    float            lens_k1;
-    uint8_t          denoise_3x3;
-    imlib_morph_op_t morph_op;
-    uint32_t         min_pixels;
-    uint32_t         min_area;
+    float               lens_k1;
+    uint8_t             denoise_3x3;
+    imlib_morph_op_t    morph_op;
+    uint32_t            min_pixels;
+    uint32_t            min_area;
+    imlib_color_space_t color_space; /* 0=RGB (default), 1=CIE Lab D65 (1-cycle DTCM LUT) */
 } imlib_pipeline_cfg_t;
 
 int imlib_fused_find_blobs(
@@ -258,5 +293,71 @@ int imlib_fused_find_blobs(
     size_t                     *out_count,
     imlib_blob_stats_t         *out_stats
 );
+
+/* ----------------------------------------------------------------------------
+ * Mode B: Zero-Framebuffer Incremental Line-Streaming Engine (up to 1280 px wide)
+ *
+ * Consumes raw camera scanlines directly from tiny DCMI DMA ping-pong strips
+ * (e.g. 8-line strips = 10-20 KB) without ever allocating a full framebuffer!
+ * Uses the exact same 1-cycle DTCM LUT + 32-px bit-packed morph + hardware CTZ RLE.
+ * ---------------------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t            w;
+    uint32_t            h;
+    pixformat_t         pixfmt;
+    size_t              nplanes;
+    uint32_t            nwords;
+    size_t              slot_words;
+    imlib_morph_op_t    morph_op;
+    uint32_t            min_pixels;
+    uint32_t            min_area;
+    const uint8_t      *lut;
+    uint32_t            rows_fed;
+    void               *rle_prev_runs;
+    void               *rle_curr_runs;
+    uint16_t           *rle_parent;
+    void               *rle_acc;
+    size_t              rle_max_row_runs;
+    size_t              rle_prev_count;
+    uint16_t            rle_next_label;
+    uint32_t            rle_runs_total;
+    uint32_t            ring_i0;
+    uint32_t            ring_i1;
+    uint32_t            ring_i2;
+    uint8_t             bl[3];
+    uint8_t             br[3];
+    size_t              fb_used_before;
+    uint8_t             active;
+} imlib_stream_ctx_t;
+
+int imlib_stream_begin(
+    imlib_stream_ctx_t      *ctx,
+    uint32_t                 w,
+    uint32_t                 h,
+    pixformat_t              pixfmt,
+    const imlib_threshold_t *thresholds,
+    size_t                   num_thresholds,
+    imlib_color_space_t      color_space,
+    imlib_morph_op_t         morph_op,
+    uint32_t                 min_pixels,
+    uint32_t                 min_area
+);
+
+void imlib_stream_feed_row(
+    imlib_stream_ctx_t *ctx,
+    const void         *row_pixels,
+    uint32_t            y
+);
+
+int imlib_stream_finish(
+    imlib_stream_ctx_t *ctx,
+    imlib_blob_t       *out_blobs,
+    size_t              max_blobs,
+    size_t             *out_count,
+    imlib_blob_stats_t *out_stats
+);
+
+void imlib_stream_abort(imlib_stream_ctx_t *ctx);
 
 #endif /* MINORCV_IMLIB_H */

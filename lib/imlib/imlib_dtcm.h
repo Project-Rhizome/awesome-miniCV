@@ -32,6 +32,7 @@ extern uint8_t g_imlib_dtcm_scratch[IMLIB_DTCM_SCRATCH_BYTES];
 
 /* Memoized LUT preparation: returns pointer to DTCM LUT (0 rebuild on hit) */
 const uint8_t *imlib_prepare_rgb565_lut8(const imlib_threshold_t *th, size_t n);
+const uint8_t *imlib_prepare_rgb565_lab_lut8(const imlib_threshold_t *th, size_t n);
 const uint8_t *imlib_prepare_gray_lut8(const imlib_threshold_t *th, size_t n);
 
 /* Invalidate cached LUT signatures (for benchmarking cold vs warm builds) */
