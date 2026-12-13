@@ -1,0 +1,32 @@
+name: Feature Request
+description: Propose a new vision operator, hardware driver, or performance optimization
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Subsystem
+      options:
+        - lib/imlib (Vision kernels & SIMD / DTCM LUT)
+        - Mode B Zero-FB Streaming
+        - Hardware Port (STM32H743 / Sensor / LCD / DMA2D / JPEG)
+        - MicroPython Bindings (csi / image / lcd / proto)
+        - Host Tools & Protocol
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation & Use Case
+      description: What real-time embedded vision problem does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design & Memory Budget
+      description: Outline expected ITCM/DTCM/AXI SRAM impact and performance target (cycles/px or FPS).
+    validations:
+      required: false

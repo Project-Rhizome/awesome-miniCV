@@ -1,0 +1,38 @@
+name: Bug Report
+description: Report a firmware, vision algorithm, hardware driver, or host tool issue
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Target Backend
+      options:
+        - STM32H7_HW (OpenMV4 H7 R2 real silicon)
+        - STM32H7_HW (Other STM32H743 board)
+        - RENODE (Simulation)
+        - Host Tools (live_web / grab_frame / minorcv_studio)
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: Firmware Commit / Build Type
+      placeholder: "e.g., 4a4813f (Release LTO / Debug)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug, expected behavior, and minimal steps to reproduce.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: UART / Renode / DWT Logs
+      description: Paste relevant console output, memory usage summary, or MicroPython traceback.
+      render: text

@@ -12,3 +12,7 @@ build*/
 __pycache__/
 *.pyc
 .vscode/
+.DS_Store
+snapshot_*.png
+frame.png
+frame_swapped.png

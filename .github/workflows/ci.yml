@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "perf/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-regress:
+    name: Build All Targets & Renode Step 0-8 Regression
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository (with MicroPython submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install ARM Cortex-M7 toolchain and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-none-eabi \
+            binutils-arm-none-eabi \
+            libnewlib-arm-none-eabi \
+            cmake \
+            ninja-build \
+            python3
+          arm-none-eabi-gcc --version
+
+      - name: Build Renode self-test firmware (Debug)
+        run: |
+          cmake -G Ninja -B build-renode \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi-gcc.cmake \
+            -DTARGET_BACKEND=RENODE \
+            -DENABLE_SELF_TESTS=ON \
+            -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-renode --parallel
+
+      - name: Build Renode application REPL firmware (Release)
+        run: |
+          cmake -G Ninja -B build-renode-app \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi-gcc.cmake \
+            -DTARGET_BACKEND=RENODE \
+            -DENABLE_SELF_TESTS=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-renode-app --parallel
+
+      - name: Build STM32H7_HW firmware (Self-Test Debug & Production Release LTO)
+        run: |
+          cmake -G Ninja -B build-hw \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi-gcc.cmake \
+            -DTARGET_BACKEND=STM32H7_HW \
+            -DENABLE_SELF_TESTS=ON \
+            -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-hw --parallel
+
+          cmake -G Ninja -B build-hw-release \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi-gcc.cmake \
+            -DTARGET_BACKEND=STM32H7_HW \
+            -DENABLE_SELF_TESTS=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-hw-release --parallel
+
+      - name: Run host Python tool self-tests
+        run: |
+          python3 tools/proto_parser.py --self-test
+          python3 tools/minorcv_studio.py --self-test
+          python3 tools/grab_frame.py --self-test
+          python3 tools/live_web.py --self-test
+
+      - name: Cache Renode 1.17.1 Linux portable
+        id: cache-renode
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/renode-1.17.1
+          key: renode-linux-portable-1.17.1
+
+      - name: Install Renode 1.17.1 Linux portable
+        if: steps.cache-renode.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.cache/renode-1.17.1
+          curl -fsSL https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux-portable.tar.gz \
+            | tar -xz --strip-components=1 -C ~/.cache/renode-1.17.1
+
+      - name: Run Renode headless regression (Step 0-8)
+        run: |
+          ~/.cache/renode-1.17.1/renode --disable-xwt --port -1 \
+            -e "include @sim/run.resc; sleep 20; quit" > renode_ci.log 2>&1 || true
+          cat renode_ci.log
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          log = Path("renode_ci.log").read_text(encoding="utf-8", errors="replace")
+          required = [
+              "[PASS] Step0 STM32H7 Boot OK",
+              "[PASS] Step1 Memory & FB OK",
+              "[PASS] Step2 Virtual CSI Pipeline OK",
+              "[PASS] Step3 imlib & Protocol OK",
+              "[PASS] Step4 MicroPython Binding OK",
+              "[PASS] Step5 Extended imlib & PyProto OK",
+              "[PASS] Step6 Fused Pipeline & OpenMV Features OK",
+              "[PASS] Step7 Dual-Mode CIE Lab & Zero-FB Streaming OK",
+              "[PASS] Step8 C Bugfix & Stress Tests OK",
+              "[PASS] Step8 Py Stale-Image & Stream Guards OK",
+          ]
+          missing = [m for m in required if m not in log]
+          if missing:
+              raise SystemExit("Missing required PASS markers:\n  " + "\n  ".join(missing))
+          print(f"[ALL PASS] Verified {len(required)}/{len(required)} Renode Step 0-8 markers.")
+          PY

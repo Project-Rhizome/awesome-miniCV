@@ -11,7 +11,8 @@
 [![Mode B](https://img.shields.io/badge/Mode%20B%20Zero--FB-HD%20720p%20in%2020KB%20RAM-1565C0?style=for-the-badge)](ports/stm32h7/stm32_csi.c)
 [![Speedup](https://img.shields.io/badge/vs%20OpenMV%20v4.8.1-13.6x%20Faster-FF6F00?style=for-the-badge)](lib/imlib/pipeline.c)
 [![Runtime](https://img.shields.io/badge/Runtime-MicroPython%20Zero--Copy-2B2728?style=for-the-badge&logo=python)](modules/)
-[![CI](https://img.shields.io/badge/Renode%201.17-Step%200--8%20Verified-00A86B?style=for-the-badge)](sim/)
+[![CI](https://img.shields.io/github/actions/workflow/status/Project-Rhizome/awesome-miniCV/ci.yml?branch=main&style=for-the-badge&label=Renode%20Step%200-8%20CI)](https://github.com/Project-Rhizome/awesome-miniCV/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-MIT-00A86B?style=for-the-badge)](LICENSE)
 
 </div>
 
@@ -269,6 +270,14 @@ awesome-miniCV/
 | **主控与镜头** | **OpenMV4 H7 R2**（STM32H743VI Rev V + **MT9M114**） | 板载 24 MHz XCLK(PA8)、I2C1(PB8/PB9)、8-bit DCMI、Micro-USB 供电与 DFU 烧录 |
 | **脱机预览屏** | **1.8" SPI ST7735S LCD 扩展板**（OpenMV 官方引脚兼容） | 直插排针即用：`P0(PB15) MOSI`、`P2(PB13) SCK`、`P3(PB12) CS`、`P6(PA5) BL`、`P7(PD12) RST`、`P8(PD13) RS`，15 MHz SPI2 竖屏正像 |
 | **高速调试串口** | **CH343P USB-TTL 模块**（3.3V 电平） | `P4(PB10 USART3_TX) → RXD`、`P5(PB11 USART3_RX) → TXD`、`GND → GND`，921,600 bps 稳定支持 REPL + 无损图传 + 免拆线 `csi.dfu()` |
+
+---
+
+## 开源协议与引用
+
+- 本项目基于 [MIT License](LICENSE) 开源（内嵌 [MicroPython](lib/micropython/LICENSE) 同样为 MIT 协议）。
+- 贡献规范与回归验证流程请见 [CONTRIBUTING.md](CONTRIBUTING.md)，版本演进请见 [CHANGELOG.md](CHANGELOG.md)。
+- 如需在论文或工程报告中引用本项目，请参考 [CITATION.cff](CITATION.cff) 或点击仓库右侧的 **Cite this repository**。
 
 ---
 

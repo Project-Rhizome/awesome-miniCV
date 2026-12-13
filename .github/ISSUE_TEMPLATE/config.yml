@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Architecture & Memory Redlines
+    url: https://github.com/Project-Rhizome/awesome-miniCV/blob/main/ARCHITECTURE.md
+    about: Read STM32H743 multi-domain memory rules and hardware separation guidelines.
+  - name: Physical Limits Optimization Roadmap
+    url: https://github.com/Project-Rhizome/awesome-miniCV/blob/main/PHYSICAL_LIMITS_ROADMAP.md
+    about: Review Cortex-M7 optimization targets and real-silicon benchmark roadmap.

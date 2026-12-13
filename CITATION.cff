@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+title: "awesome-miniCV: Zero-HAL Bare-Metal Embedded Vision Framework for STM32H743"
+message: "If you use awesome-miniCV in your project, hardware benchmark, or research, please cite it using the metadata below."
+type: software
+authors:
+  - alias: "Rhizome"
+    email: "rhizomenerve@gmail.com"
+repository-code: "https://github.com/Project-Rhizome/awesome-miniCV"
+url: "https://github.com/Project-Rhizome/awesome-miniCV"
+license: MIT
+version: "0.2.0"
+date-released: "2026-12-14"
+keywords:
+  - stm32h743
+  - cortex-m7
+  - bare-metal
+  - embedded-vision
+  - computer-vision
+  - micropython
+  - openmv
+  - renode
+  - cie-lab
+  - zero-framebuffer
+abstract: >-
+  A zero-HAL bare-metal embedded computer vision framework for ARM Cortex-M7
+  (STM32H743 @ 480 MHz) featuring a 64 KB DTCM 1-cycle CIE Lab lookup table,
+  a 32-pixel bit-parallel single-pass fused vision pipeline, a Mode B
+  zero-framebuffer DCMI/DMA2 double-buffer line-streaming engine (running
+  VGA RGB565 and HD 720p in 20 KB RAM without external SDRAM), zero-copy
+  MicroPython bindings, 15 MHz SPI2 ST7735 LCD output, and Renode CI verification.
