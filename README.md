@@ -100,7 +100,7 @@ flowchart LR
 | **内存占用** | QVGA 彩色 150 KB/帧（双缓冲）；VGA 灰度 300 KB（单缓冲） | **QVGA 仅 10 KB / VGA 彩色仅 20 KB / HD 720p 仅 20 KB** |
 | **适用场景** | 需要本地 LCD 实时显示、上位机抓图、画框、滤波、边缘、巡线回归 | 远距离小目标（激光点/高速产线/720p 追踪），只需坐标输出、无需留存整张大图 |
 
-### 3. 完整真机驱动栈（零 HAL 手写）
+### 3. 完整真机驱动栈
 - **MT9M114 完整 ISP 标定**（[stm32_csi.c](ports/stm32h7/stm32_csi.c)）：24 MHz TIM1 XCLK + I2C1 SCCB + onsemi Sensor Optimization & Errata 1/2 + PLL `24→48 MHz` + 3×3 AWB CCM 色彩矩阵 + AWB 高色温去蓝增益 + **动态分辨率同步 AWB 裁剪窗与 5×5 AE 统计窗口** + 硬件正像 (`HMIRROR | VFLIP`) + DCMI `BSM_1_OF_2` 零 CPU 抽灰度。
 - **1.8" ST7735S 脱机掌机驱动**（[lcd_st7735.c](ports/stm32h7/lcd_st7735.c)）：零 HAL SPI2 Master Simplex TX @ **15 MHz**（`PLL1_Q 120 MHz / 8`），原生竖屏正像 `128×160`（`rotation=2 / 0xC0`），开机自检后自动进入脱机全屏彩色实时预览 + 红/绿/蓝三色 CIE Lab 目标追踪。
 - **免拆线软件 DFU**（[board_stm32h7.c](ports/stm32h7/board_stm32h7.c)）：MicroPython REPL 一行 `csi.dfu()` 干净关闭外设、Cache 与 SysTick 并 `cpsie i` 直跳 STM32H743 原厂 ROM USB DFU（`0x1FF09800`），配合 CH343P 实现全程免碰跳线全自动烧录。
