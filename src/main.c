@@ -449,7 +449,7 @@ static void run_hw_live_camera_bringup(void) {
  * Instantly exits into interactive MicroPython REPL if ANY byte arrives on USART3! */
 static void run_hw_standalone_lcd_preview(void) {
     printf("\n=== Standalone 1.8\" ST7735 LCD Live Preview (Press Ctrl-C for REPL) ===\n");
-    (void)lcd_init(1U, 0); /* Full-screen Landscape 160x128 (0x60; sensor outputs upright via HMIRROR|VFLIP!) */
+    (void)lcd_init(0U, 0); /* Portrait 128x160 (0x00, MV=0): upright with USB at bottom + MT9M114 HMIRROR|VFLIP! */
 
     if (csi_init() != CSI_OK ||
         csi_set_pixformat(PIXFORMAT_RGB565) != CSI_OK ||
