@@ -22,7 +22,7 @@ int hw_dma2d_fill_rgb565(
     }
 
     uint16_t *dst_ptr = &((uint16_t *)img->data)[(uint32_t)y * img->w + x];
-    size_t region_bytes = (size_t)img->w * (size_t)h * sizeof(uint16_t);
+    size_t region_bytes = image_roi_span_bytes(img->w, w, h, sizeof(uint16_t));
 
     /* Ensure dirty CPU writes reach AXI SRAM before DMA2D overwrites region */
     scb_clean_dcache_by_addr(dst_ptr, region_bytes);
@@ -62,9 +62,11 @@ int hw_dma2d_copy_rgb565(
 
     const uint16_t *src_ptr = &((const uint16_t *)src->data)[(uint32_t)sy * src->w + sx];
     uint16_t       *dst_ptr = &((uint16_t *)dst->data)[(uint32_t)dy * dst->w + dx];
+    size_t src_span = image_roi_span_bytes(src->w, w, h, sizeof(uint16_t));
+    size_t dst_span = image_roi_span_bytes(dst->w, w, h, sizeof(uint16_t));
 
-    scb_clean_dcache_by_addr(src_ptr, (size_t)src->w * (size_t)h * sizeof(uint16_t));
-    scb_clean_dcache_by_addr(dst_ptr, (size_t)dst->w * (size_t)h * sizeof(uint16_t));
+    scb_clean_dcache_by_addr(src_ptr, src_span);
+    scb_clean_dcache_by_addr(dst_ptr, dst_span);
 
     DMA2D->IFCR    = DMA2D_IFCR_CTCIF;
     DMA2D->CR      = DMA2D_CR_MODE_M2M;
@@ -81,7 +83,7 @@ int hw_dma2d_copy_rgb565(
     }
     DMA2D->IFCR = DMA2D_IFCR_CTCIF;
 
-    scb_invalidate_dcache_by_addr(dst_ptr, (size_t)dst->w * (size_t)h * sizeof(uint16_t));
+    scb_invalidate_dcache_by_addr(dst_ptr, dst_span);
     return 0;
 }
 

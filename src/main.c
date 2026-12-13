@@ -23,6 +23,7 @@ MEM_SECTION_DTCM_HOT static uint32_t s_dtcm_hot_sentinel[8];
 
 extern int test_memory(void);
 extern int run_step3_imlib_and_protocol_test(void);
+extern int run_step8_bugfix_tests(void);
 extern void run_imlib_benchmarks(void);
 
 #if !defined(TARGET_STM32H7_HW)
@@ -152,12 +153,61 @@ static const char k_step4_and_step5_boot_script[] =
     "st_hd = csi.stream_stats()\n"
     "print('[PY] Mode B HD 1280x720 Stream:', len(hd_blobs), 'blobs, strip_ram =', st_hd['strip_ram_bytes'], 'B')\n"
     "assert len(hd_blobs) == 2 and st_hd['w'] == 1280 and st_hd['h'] == 720\n"
+    "assert st_qvga['labels_overflow'] == 0 and st_hd['labels_overflow'] == 0\n"
     "\n"
+    "# --- Step 8 (Py): Stale Zero-Copy Image Guard & Mode B MORPH_OPEN Rejection ---\n"
+    "open_rejected = False\n"
+    "try:\n"
+    "    csi.stream_find_blobs(lab_th, pixformat=csi.RGB565, framesize=csi.QVGA, morph=image.MORPH_OPEN, lab=True)\n"
+    "except ValueError:\n"
+    "    open_rejected = True\n"
+    "assert open_rejected\n"
+    "\n"
+    "img_old = csi.snapshot()\n"
+    "assert img_old.is_valid()\n"
+    "img_new = csi.snapshot()\n"
+    "assert (not img_old.is_valid()) and img_new.is_valid()\n"
+    "assert 'STALE' in repr(img_old)\n"
+    "for fn in (\n"
+    "    lambda: img_old.find_blobs(thresholds),\n"
+    "    lambda: img_old.fused_find_blobs(thresholds),\n"
+    "    lambda: img_old.get_statistics(),\n"
+    "    lambda: img_old.draw_rectangle(0, 0, 10, 10),\n"
+    "    lambda: lcd.display(img_old),\n"
+    "    lambda: proto.send_image(img_old, scale=2),\n"
+    "):\n"
+    "    stale_caught = False\n"
+    "    try:\n"
+    "        fn()\n"
+    "    except RuntimeError:\n"
+    "        stale_caught = True\n"
+    "    assert stale_caught\n"
+    "\n"
+    "csi.set_framesize(csi.QQVGA)\n"
+    "assert not img_new.is_valid()\n"
+    "reconf_caught = False\n"
+    "try:\n"
+    "    img_new.get_statistics()\n"
+    "except RuntimeError:\n"
+    "    reconf_caught = True\n"
+    "assert reconf_caught\n"
+    "\n"
+    "img_last = csi.snapshot()\n"
+    "assert img_last.is_valid()\n"
     "csi.deinit()\n"
+    "assert not img_last.is_valid()\n"
+    "deinit_caught = False\n"
+    "try:\n"
+    "    img_last.find_blobs(thresholds)\n"
+    "except RuntimeError:\n"
+    "    deinit_caught = True\n"
+    "assert deinit_caught\n"
+    "\n"
     "gc.collect()\n"
     "print('[PY] Post-GC gc.mem_free =', gc.mem_free(), 'B')\n"
     "print('[PASS] Step6 Fused Pipeline & OpenMV Features OK')\n"
-    "print('[PASS] Step7 Dual-Mode CIE Lab & Zero-FB Streaming OK')\n";
+    "print('[PASS] Step7 Dual-Mode CIE Lab & Zero-FB Streaming OK')\n"
+    "print('[PASS] Step8 Py Stale-Image & Stream Guards OK')\n";
 #endif
 
 static void print_region(const char *name, const void *start, const void *end, const char *role) {
@@ -343,7 +393,7 @@ static int run_step2_virtual_csi_test(void) {
 
 #endif /* MINORCV_ENABLE_SELF_TESTS */
 
-#if defined(TARGET_STM32H7_HW)
+#if defined(TARGET_STM32H7_HW) && MINORCV_ENABLE_SELF_TESTS
 static void run_hw_live_camera_bringup(void) {
     printf("\n=== OpenMV4 H7 R2 Real Hardware Dual-Mode Bring-Up ===\n");
     board_systick_init();
@@ -558,6 +608,7 @@ int main(void) {
 
 #if defined(TARGET_STM32H7_HW)
     /* Real silicon bring-up: Mode A CIE Lab + Mode B Zero-FB Streaming + Live LCD Preview */
+    (void)run_step8_bugfix_tests();
     run_hw_live_camera_bringup();
     run_imlib_benchmarks();
     run_hw_standalone_lcd_preview();
@@ -569,6 +620,9 @@ int main(void) {
 
     /* Step 3: Pure C imlib blob detection + binary UART protocol test */
     (void)run_step3_imlib_and_protocol_test();
+
+    /* Step 8 (C): Mode B DBM ring overrun, MORPH_OPEN guard, label overflow & DMA2D span */
+    (void)run_step8_bugfix_tests();
 
     /* Quantitative DWT CYCCNT performance benchmark */
     run_imlib_benchmarks();

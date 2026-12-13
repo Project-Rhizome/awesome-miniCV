@@ -72,8 +72,9 @@ static mp_obj_t py_csi_snapshot(size_t n_args, const mp_obj_t *args) {
         mp_raise_OSError(MP_EIO);
     }
 
-    /* Zero-copy: Image wraps img.data pointer straight inside AXI SRAM */
-    return py_image_new(&img);
+    /* Zero-copy: Image wraps img.data pointer straight inside AXI SRAM,
+     * tagged with current CSI framebuffer generation to guard against stale use. */
+    return py_image_new_csi(&img, csi_get_fb_generation());
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(py_csi_snapshot_obj, 0, 1, py_csi_snapshot);
 
@@ -177,6 +178,10 @@ static mp_obj_t py_csi_stream_find_blobs(size_t n_args, const mp_obj_t *pos_args
         mp_raise_OSError(MP_ETIMEDOUT);
     } else if (rc == CSI_ERR_NOMEM) {
         mp_raise_msg(&mp_type_MemoryError, MP_ERROR_TEXT("stream alloc failed"));
+    } else if (rc == CSI_ERR_UNSUPPORTED) {
+        mp_raise_ValueError(MP_ERROR_TEXT("unsupported stream mode option (MORPH_OPEN unsupported)"));
+    } else if (rc == CSI_ERR_INVALID) {
+        mp_raise_ValueError(MP_ERROR_TEXT("invalid stream_find_blobs argument"));
     } else if (rc != CSI_OK) {
         mp_raise_OSError(MP_EIO);
     }
@@ -190,7 +195,7 @@ static mp_obj_t py_csi_stream_find_blobs(size_t n_args, const mp_obj_t *pos_args
 static MP_DEFINE_CONST_FUN_OBJ_KW(py_csi_stream_find_blobs_obj, 1, py_csi_stream_find_blobs);
 
 static mp_obj_t py_csi_stream_stats(void) {
-    mp_obj_t d = mp_obj_new_dict(7);
+    mp_obj_t d = mp_obj_new_dict(8);
     mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_w),              mp_obj_new_int_from_uint(s_last_stream_stats.w));
     mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_h),              mp_obj_new_int_from_uint(s_last_stream_stats.h));
     mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_strip_lines),    mp_obj_new_int_from_uint(s_last_stream_stats.strip_lines));
@@ -198,6 +203,7 @@ static mp_obj_t py_csi_stream_stats(void) {
     mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_total_us),       mp_obj_new_int_from_uint(s_last_stream_stats.total_us));
     mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_post_frame_us),  mp_obj_new_int_from_uint(s_last_stream_stats.post_frame_us));
     mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_overruns),       mp_obj_new_int_from_uint(s_last_stream_stats.overruns));
+    mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_labels_overflow),mp_obj_new_int_from_uint(s_last_stream_stats.labels_overflow));
     return d;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(py_csi_stream_stats_obj, py_csi_stream_stats);

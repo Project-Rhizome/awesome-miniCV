@@ -39,6 +39,7 @@ static volatile uint8_t s_streaming      = 0U;
 static volatile uint32_t s_vsync_ms      = 0U;
 static volatile uint32_t s_vsync_count   = 0U;
 static volatile uint32_t s_dropped_count = 0U;
+static volatile uint32_t s_fb_generation = 0U;
 static uint32_t          s_last_seq      = 0U;
 
 static inline uint8_t rgb565_to_gray(uint16_t px) {
@@ -79,6 +80,7 @@ static int renode_csi_reconfigure_fb(void) {
 
     s_streaming   = 0U;
     s_active_vbuf = NULL;
+    s_fb_generation++;
     s_last_seq    = 0U;
     s_vsync_ms    = 0U;
     s_buf_count   = 0U;
@@ -199,6 +201,7 @@ int csi_init(void) {
     s_vsync_count   = 0U;
     s_dropped_count = 0U;
     s_last_seq      = 0U;
+    s_fb_generation++;
 
     framebuffer_deinit(&s_fb);
     fb_alloc_init();
@@ -215,6 +218,7 @@ void csi_deinit(void) {
     board_set_systick_callback(NULL);
     s_active_vbuf = NULL;
     s_buf_count   = 0U;
+    s_fb_generation++;
     framebuffer_deinit(&s_fb);
     s_initialized = 0U;
 }
@@ -256,6 +260,7 @@ int csi_snapshot(image_t *img, uint32_t timeout_ms) {
         (void)framebuffer_release(&s_fb, s_active_vbuf);
         s_active_vbuf = NULL;
     }
+    s_fb_generation++;
 
     uint32_t start_ms = board_millis();
     vbuffer_t *latest = NULL;
@@ -306,6 +311,10 @@ uint32_t csi_get_vsync_count(void) {
 
 uint32_t csi_get_buffer_count(void) {
     return s_buf_count;
+}
+
+uint32_t csi_get_fb_generation(void) {
+    return s_fb_generation;
 }
 
 int csi_reg_read16(uint16_t reg, uint16_t *out_val) {
@@ -370,7 +379,10 @@ int csi_stream_find_blobs(
                                 color_space, morph_op, min_pixels, min_area);
     if (rc != IMLIB_OK) {
         fb_alloc_free_till_mark();
-        return (rc == IMLIB_ERR_NOMEM) ? CSI_ERR_NOMEM : CSI_ERR_INVALID;
+        if (rc == IMLIB_ERR_NOMEM) {
+            return CSI_ERR_NOMEM;
+        }
+        return (rc == IMLIB_ERR_UNSUPPORTED) ? CSI_ERR_UNSUPPORTED : CSI_ERR_INVALID;
     }
 
     dwt_init();
@@ -416,6 +428,7 @@ int csi_stream_find_blobs(
         out_stats->total_us        = dwt_cycles_to_us(cyc_end - cyc_start, board_sysclk_hz());
         out_stats->post_frame_us   = dwt_cycles_to_us(cyc_end - cyc_last_row, board_sysclk_hz());
         out_stats->overruns        = 0U;
+        out_stats->labels_overflow = bstats.labels_overflow;
     }
 
     return (rc == IMLIB_OK) ? CSI_OK : CSI_ERR_INVALID;

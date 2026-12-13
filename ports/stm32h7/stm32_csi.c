@@ -5,6 +5,7 @@
 #include "omv_csi.h"
 #include "board.h"
 #include "cortex_m7_cache.h"
+#include "csi_stream_ring.h"
 #include "dwt_perf.h"
 #include "fb_alloc.h"
 #include "framebuffer.h"
@@ -67,6 +68,7 @@ static pixformat_t s_sensor_pixfmt = PIXFORMAT_INVALID;
 static volatile uint32_t s_frame_seq     = 0U;
 static volatile uint32_t s_vsync_count   = 0U;
 static volatile uint32_t s_dropped_count = 0U;
+static volatile uint32_t s_fb_generation = 0U;
 static volatile uint8_t  s_frame_done    = 0U;
 static volatile uint8_t  s_frame_ovr     = 0U;
 
@@ -76,13 +78,8 @@ static volatile uint32_t s_dma_next_addr = 0U;
 
 /* Mode B: Zero-Framebuffer DCMI + DMA2 Double-Buffer (DBM) line-streaming state */
 static volatile uint8_t  s_stream_mode          = 0U;
-static volatile uint32_t s_stream_total_strips  = 0U;
-static volatile uint32_t s_stream_strips_done   = 0U;
-static volatile uint32_t s_stream_overruns      = 0U;
 static volatile uint32_t s_stream_last_done_cyc = 0U;
-static volatile uint8_t  s_stream_ring_buf[8];
-static volatile uint32_t s_stream_ring_head     = 0U;
-static volatile uint32_t s_stream_ring_tail     = 0U;
+static csi_stream_ring_t s_stream_ring;
 
 static void hw_delay_ms(uint32_t ms) {
     uint32_t start = board_millis();
@@ -328,15 +325,7 @@ void DMA2_Stream1_IRQHandler(void) {
     if (s_stream_mode) {
         /* Double-Buffer Mode (DBM): if CT==1 hardware switched to M1AR so M0AR (0) finished! */
         uint8_t finished_idx = ((DMA2->STREAM[1].CR & DMA_SxCR_CT) != 0U) ? 0U : 1U;
-        uint32_t next_head   = (s_stream_ring_head + 1U) & 7U;
-        if (next_head == s_stream_ring_tail) {
-            s_stream_overruns++;
-        } else {
-            s_stream_ring_buf[s_stream_ring_head] = finished_idx;
-            s_stream_ring_head = next_head;
-        }
-        uint32_t done = ++s_stream_strips_done;
-        if (done >= s_stream_total_strips) {
+        if (csi_stream_ring_isr_push(&s_stream_ring, finished_idx)) {
             s_stream_last_done_cyc = dwt_cycles();
             DCMI->CR = 0U;
             DMA2->STREAM[1].CR &= ~DMA_SxCR_EN;
@@ -368,7 +357,7 @@ void DCMI_IRQHandler(void) {
         s_frame_ovr = 1U;
         s_dropped_count++;
         if (s_stream_mode) {
-            s_stream_overruns++;
+            s_stream_ring.overruns++;
         }
     }
     if ((mis & DCMI_MIS_FRAME_MIS) != 0U) {
@@ -532,6 +521,7 @@ static int hw_reconfigure_sensor_and_fb(void) {
     }
 
     s_active_vbuf = NULL;
+    s_fb_generation++;
     if (framebuffer_init(&s_fb, buf_count, frame_bytes) != 0) {
         return CSI_ERR_NOMEM;
     }
@@ -566,6 +556,7 @@ int csi_init(void) {
     s_vsync_count   = 0U;
     s_dropped_count = 0U;
     s_stream_mode   = 0U;
+    s_fb_generation++;
 
     framebuffer_deinit(&s_fb);
     fb_alloc_init();
@@ -673,6 +664,7 @@ void csi_deinit(void) {
     s_csi_inited  = 0U;
     s_buf_count   = 0U;
     s_active_vbuf = NULL;
+    s_fb_generation++;
     framebuffer_deinit(&s_fb);
 }
 
@@ -719,6 +711,7 @@ int csi_snapshot(image_t *img, uint32_t timeout_ms) {
         (void)framebuffer_release(&s_fb, s_active_vbuf);
         s_active_vbuf = NULL;
     }
+    s_fb_generation++;
 
     vbuffer_t *vb = framebuffer_get_free(&s_fb);
     if (vb == NULL) {
@@ -857,7 +850,10 @@ int csi_stream_find_blobs(
                             color_space, morph_op, min_pixels, min_area);
     if (rc != IMLIB_OK) {
         fb_alloc_free_till_mark();
-        return (rc == IMLIB_ERR_NOMEM) ? CSI_ERR_NOMEM : CSI_ERR_INVALID;
+        if (rc == IMLIB_ERR_NOMEM) {
+            return CSI_ERR_NOMEM;
+        }
+        return (rc == IMLIB_ERR_UNSUPPORTED) ? CSI_ERR_UNSUPPORTED : CSI_ERR_INVALID;
     }
 
     dwt_init();
@@ -865,12 +861,8 @@ int csi_stream_find_blobs(
 
     /* Arm DMA2 Stream1 in hardware Double-Buffer Mode (DBM) */
     s_stream_mode          = 1U;
-    s_stream_total_strips  = total_strips;
-    s_stream_strips_done   = 0U;
-    s_stream_overruns      = 0U;
     s_stream_last_done_cyc = 0U;
-    s_stream_ring_head     = 0U;
-    s_stream_ring_tail     = 0U;
+    csi_stream_ring_init(&s_stream_ring, total_strips);
     s_frame_done           = 0U;
     s_frame_ovr            = 0U;
 
@@ -906,10 +898,8 @@ int csi_stream_find_blobs(
     uint32_t t0              = board_millis();
 
     while (consumed_strips < total_strips) {
-        if (s_stream_ring_tail != s_stream_ring_head) {
-            uint8_t idx = s_stream_ring_buf[s_stream_ring_tail];
-            s_stream_ring_tail = (s_stream_ring_tail + 1U) & 7U;
-
+        uint8_t idx = 0U;
+        if (csi_stream_ring_peek(&s_stream_ring, &idx)) {
             uint8_t *buf = (idx == 0U) ? strip0 : strip1;
             /* Invalidate ONLY this tiny 5-10 KB strip in L1 D-Cache! */
             scb_invalidate_dcache_by_addr(buf, strip_bytes);
@@ -917,31 +907,36 @@ int csi_stream_find_blobs(
             for (uint32_t r = 0U; r < strip_lines; ++r) {
                 imlib_stream_feed_row(&sctx, buf + (r * row_bytes), cur_y++);
             }
+            /* Commit ONLY after all reads from `buf` finish so DBM overrun check sees
+             * the buffer as occupied throughout CPU processing! */
+            csi_stream_ring_commit(&s_stream_ring);
             consumed_strips++;
         } else {
-            if (s_frame_done && s_stream_ring_tail == s_stream_ring_head) {
-                /* DCMI frame ended on final partial strip: flush all completed scanlines */
-                uint32_t words_per_strip = strip_bytes >> 2;
-                uint32_t rem_words = st->NDTR;
-                uint32_t got_bytes = (rem_words < words_per_strip)
-                                   ? ((words_per_strip - rem_words) * 4U) : 0U;
-                uint32_t got_rows  = got_bytes / row_bytes;
-                if (got_rows > 0U && cur_y < h) {
-                    uint8_t cur_idx = ((st->CR & DMA_SxCR_CT) != 0U) ? 1U : 0U;
-                    uint8_t *buf = (cur_idx == 0U) ? strip0 : strip1;
-                    scb_invalidate_dcache_by_addr(buf, strip_bytes);
-                    for (uint32_t r = 0U; r < got_rows && cur_y < h; ++r) {
-                        imlib_stream_feed_row(&sctx, buf + (r * row_bytes), cur_y++);
+            if (s_frame_done && csi_stream_ring_pending(&s_stream_ring) == 0U) {
+                /* DCMI frame ended on final partial strip (only if fewer than total_strips finished) */
+                if (s_stream_ring.strips_done < total_strips) {
+                    uint32_t words_per_strip = strip_bytes >> 2;
+                    uint32_t rem_words = st->NDTR;
+                    uint32_t got_bytes = (rem_words < words_per_strip)
+                                       ? ((words_per_strip - rem_words) * 4U) : 0U;
+                    uint32_t got_rows  = got_bytes / row_bytes;
+                    if (got_rows > 0U && cur_y < h) {
+                        uint8_t cur_idx = ((st->CR & DMA_SxCR_CT) != 0U) ? 1U : 0U;
+                        uint8_t *buf = (cur_idx == 0U) ? strip0 : strip1;
+                        scb_invalidate_dcache_by_addr(buf, strip_bytes);
+                        for (uint32_t r = 0U; r < got_rows && cur_y < h; ++r) {
+                            imlib_stream_feed_row(&sctx, buf + (r * row_bytes), cur_y++);
+                        }
                     }
+                    s_stream_last_done_cyc = dwt_cycles();
                 }
-                s_stream_last_done_cyc = dwt_cycles();
                 break;
             }
             if ((uint32_t)(board_millis() - t0) > timeout_ms) {
                 printf("  [STREAM TIMEOUT] %lux%lu done=%lu/%lu consumed=%lu ovr=%lu NDTR=%lu SR=0x%02lX RIS=0x%02lX\n",
                        (unsigned long)w, (unsigned long)h,
-                       (unsigned long)s_stream_strips_done, (unsigned long)total_strips,
-                       (unsigned long)consumed_strips, (unsigned long)s_stream_overruns,
+                       (unsigned long)s_stream_ring.strips_done, (unsigned long)total_strips,
+                       (unsigned long)consumed_strips, (unsigned long)s_stream_ring.overruns,
                        (unsigned long)st->NDTR, (unsigned long)DCMI->SR, (unsigned long)DCMI->RIS);
                 DCMI->CR = 0U;
                 st->CR &= ~DMA_SxCR_EN;
@@ -975,7 +970,8 @@ int csi_stream_find_blobs(
         out_stats->post_frame_us   = (s_stream_last_done_cyc != 0U)
                                    ? dwt_cycles_to_us(cyc_end - s_stream_last_done_cyc, board_sysclk_hz())
                                    : 0U;
-        out_stats->overruns        = s_stream_overruns;
+        out_stats->overruns        = s_stream_ring.overruns;
+        out_stats->labels_overflow = bstats.labels_overflow;
     }
 
     return (rc == IMLIB_OK) ? CSI_OK : CSI_ERR_INVALID;
@@ -1001,6 +997,10 @@ uint32_t csi_get_vsync_count(void) {
 
 uint32_t csi_get_buffer_count(void) {
     return s_buf_count;
+}
+
+uint32_t csi_get_fb_generation(void) {
+    return s_fb_generation;
 }
 
 int csi_reg_read16(uint16_t reg, uint16_t *out_val) {

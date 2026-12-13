@@ -15,7 +15,11 @@ import threading
 import time
 import urllib.parse
 import zlib
-import serial
+
+try:
+    import serial
+except ImportError:  # Allows --self-test without pyserial installed
+    serial = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import grab_frame as gf
@@ -108,15 +112,7 @@ class CameraBridge:
 
     def run_mode_b(self) -> str:
         with self.lock:
-            cmd = (
-                "b1,s1=csi.stream_find_blobs([(20,85,22,127,8,127)],framesize=csi.QVGA,pixformat=csi.RGB565,lab=True,morph=image.MORPH_ERODE);"
-                "b2,s2=csi.stream_find_blobs([(20,85,22,127,8,127)],framesize=csi.VGA,pixformat=csi.RGB565,lab=True,morph=image.MORPH_ERODE);"
-                "b3,s3=csi.stream_find_blobs([(180,255)],framesize=csi.HD,pixformat=csi.GRAYSCALE);"
-                "print('MODEB|QVGA:',s1['strip_ram_bytes']//1024,'KB post=',s1['post_frame_us'],'us ovr=',s1['overruns'],'blobs=',len(b1),"
-                "'| VGA:',s2['strip_ram_bytes']//1024,'KB post=',s2['post_frame_us'],'us ovr=',s2['overruns'],'blobs=',len(b2),"
-                "'| HD720p:',s3['strip_ram_bytes']//1024,'KB total=',s3['total_us'],'us ovr=',s3['overruns'],'blobs=',len(b3))"
-            )
-            out = gf.exec_repl(self.ser, cmd, wait=1.0)
+            out = gf.exec_repl(self.ser, gf.MODE_B_REPL_CMD, wait=1.0)
             # Restore QVGA RGB565 for Mode A live stream
             gf.exec_repl(self.ser, "csi.set_pixformat(csi.RGB565); csi.set_framesize(csi.QVGA)", wait=0.4)
             line = next((l.strip()[6:] for l in out.splitlines() if l.strip().startswith("MODEB|")), out.strip()[:160])
@@ -213,12 +209,28 @@ poll();
 """
 
 
+def run_self_test() -> int:
+    """Offline self-test for PNG encoder and Mode B command bridge."""
+    png = encode_png_rgb24(2, 2, bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]))
+    assert png.startswith(b"\x89PNG\r\n\x1a\n") and png.endswith(b"IEND\xaeB`\x82")
+    assert "csi.stream_stats()" in gf.MODE_B_REPL_CMD
+    assert "b1,s1=" not in gf.MODE_B_REPL_CMD
+    print("[PASS] live_web.py self-test OK (PNG encoder + Mode B REPL contract)")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", default="COM6")
     ap.add_argument("--baud", type=int, default=921600)
     ap.add_argument("--http-port", type=int, default=8765)
+    ap.add_argument("--self-test", action="store_true", help="Run offline PNG/API self-test")
     args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+    if serial is None:
+        raise RuntimeError("pyserial is required for hardware UART mode (pip install pyserial)")
 
     bridge = CameraBridge(args.port, args.baud)
 

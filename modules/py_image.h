@@ -11,7 +11,11 @@ extern const mp_obj_type_t py_blob_type;
 /* Create a zero-copy Python Image wrapper pointing directly to img->data in AXI SRAM */
 mp_obj_t py_image_new(const image_t *img);
 
-/* Extract const image_t * from a Python Image object (returns NULL if wrong type) */
+/* Create a CSI-managed zero-copy Image bound to framebuffer generation `fb_gen` */
+mp_obj_t py_image_new_csi(const image_t *img, uint32_t fb_gen);
+
+/* Extract const image_t * from a Python Image object (returns NULL if wrong type;
+ * raises RuntimeError if the underlying CSI framebuffer has been invalidated) */
 const image_t *py_image_get_c(mp_obj_t obj);
 
 /* Create a Python Blob object from imlib_blob_t */

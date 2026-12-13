@@ -261,9 +261,10 @@ MEM_SECTION_ITCM int imlib_find_blobs_roi_ex(
     }
 
     parent[0] = 0U;
-    uint16_t next_label = 1U;
-    size_t   prev_count = 0U;
-    uint32_t runs_total = 0U;
+    uint16_t next_label      = 1U;
+    size_t   prev_count      = 0U;
+    uint32_t runs_total      = 0U;
+    uint32_t labels_overflow = 0U;
 
     for (uint32_t y = y_begin; y < y_end; ++y) {
         size_t   curr_count  = 0U;
@@ -415,6 +416,8 @@ MEM_SECTION_ITCM int imlib_find_blobs_roi_ex(
                     acc[lbl].sum_x     = sum_x;
                     acc[lbl].sum_y     = sum_y;
                     cr->label          = lbl;
+                } else {
+                    labels_overflow++;
                 }
             } else {
                 blob_acc_t *a = &acc[root];
@@ -479,6 +482,7 @@ MEM_SECTION_ITCM int imlib_find_blobs_roi_ex(
         out_stats->fb_alloc_leaked_bytes = (used_after > used_before) ? (used_after - used_before) : 0U;
         out_stats->runs_processed        = runs_total;
         out_stats->labels_created        = (uint32_t)(next_label - 1U);
+        out_stats->labels_overflow       = labels_overflow;
     }
 
     return IMLIB_OK;

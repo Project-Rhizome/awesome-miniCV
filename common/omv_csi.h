@@ -41,6 +41,7 @@ typedef struct {
     uint32_t total_us;        /* End-to-end capture + vision time */
     uint32_t post_frame_us;   /* Latency AFTER last DMA pixel arrived! */
     uint32_t overruns;        /* Strip/DCMI overrun count (0 = lossless) */
+    uint32_t labels_overflow; /* New runs dropped due to label cap (0 = lossless) */
 } csi_stream_stats_t;
 
 /* Core CSI lifecycle & capture API */
@@ -80,6 +81,7 @@ uint32_t    csi_get_frame_seq(void);
 uint32_t    csi_get_dropped_frames(void);
 uint32_t    csi_get_vsync_count(void);
 uint32_t    csi_get_buffer_count(void);
+uint32_t    csi_get_fb_generation(void);
 
 /* Low-level sensor register inspection & live ISP tuning (MT9M114 over I2C1) */
 int csi_reg_read16(uint16_t reg, uint16_t *out_val);

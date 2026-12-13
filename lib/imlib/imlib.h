@@ -86,6 +86,7 @@ typedef struct {
     size_t   fb_alloc_leaked_bytes; /* Bytes still held after cleanup (0=OK) */
     uint32_t runs_processed;        /* Total horizontal RLE runs scanned     */
     uint32_t labels_created;        /* Total provisional labels allocated    */
+    uint32_t labels_overflow;       /* New runs dropped due to label cap     */
 } imlib_blob_stats_t;
 
 /* Grayscale / luminance histogram summary & Otsu auto-threshold */
@@ -322,6 +323,7 @@ typedef struct {
     size_t              rle_prev_count;
     uint16_t            rle_next_label;
     uint32_t            rle_runs_total;
+    uint32_t            rle_labels_overflow;
     uint32_t            ring_i0;
     uint32_t            ring_i1;
     uint32_t            ring_i2;

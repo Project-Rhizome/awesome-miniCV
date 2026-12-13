@@ -22,8 +22,8 @@
  *   - P8 = PD13 : RS / DC   (GPIO PP, 0 = Cmd, 1 = Data)
  *
  * Robustness improvements for stacked headers:
- *   1. SPI2 @ 7.5 MHz (PLL1_Q 120 MHz / 16): rock-solid signal integrity even
- *      through double-stacked female headers (~25 FPS for 160x120 RGB565).
+ *   1. SPI2 @ 15.0 MHz (PLL1_Q 120 MHz / 8): high refresh rate while keeping
+ *      clean signal integrity through OpenMV4 shield headers.
  *   2. Separate CS pulses for CMD vs DATA (exact OpenMV SPIDisplay timing).
  *   3. Single contiguous TSIZE SPI transfer for entire frame (ZERO mid-frame
  *      SPE=0/1 toggles that can glitch ST7735 bit alignment!).

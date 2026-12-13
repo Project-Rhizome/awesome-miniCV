@@ -215,6 +215,9 @@ static mp_obj_t py_proto_send_image(size_t n_args, const mp_obj_t *pos_args, mp_
     uint32_t out_h = img->h / scale;
     uint32_t bpp   = (img->pixfmt == PIXFORMAT_RGB565) ? 2U : 1U;
     uint32_t payload_bytes = out_w * out_h * bpp;
+    if (scale > 1U && (out_w * bpp) > 640U) {
+        mp_raise_ValueError(MP_ERROR_TEXT("scaled row exceeds 640-byte staging buffer"));
+    }
 
     uint8_t hdr[13] = {
         0xAAU, 0x55U, PY_PROTO_CMD_IMAGE_FRAME,

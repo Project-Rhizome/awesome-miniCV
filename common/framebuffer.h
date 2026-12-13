@@ -102,4 +102,15 @@ uint32_t  framebuffer_ready_count(const framebuffer_t *fb);
 uintptr_t framebuffer_get_upper_bound(const framebuffer_t *fb);
 uint32_t  image_bpp(pixformat_t pixfmt);
 
+/* Exact contiguous byte span from pixel (x, y) through (x + w - 1, y + h - 1)
+ * inclusive. Guarantees D-Cache maintenance never overshoots past img->data end. */
+static inline size_t image_roi_span_bytes(
+    uint32_t stride_px, uint32_t w, uint32_t h, uint32_t bpp
+) {
+    if (w == 0U || h == 0U || bpp == 0U) {
+        return 0U;
+    }
+    return (((size_t)(h - 1U) * (size_t)stride_px) + (size_t)w) * (size_t)bpp;
+}
+
 #endif /* MINORCV_FRAMEBUFFER_H */

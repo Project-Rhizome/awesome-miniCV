@@ -11,7 +11,7 @@
 [![Mode B](https://img.shields.io/badge/Mode%20B%20Zero--FB-HD%20720p%20in%2020KB%20RAM-1565C0?style=for-the-badge)](ports/stm32h7/stm32_csi.c)
 [![Speedup](https://img.shields.io/badge/vs%20OpenMV%20v4.8.1-13.6x%20Faster-FF6F00?style=for-the-badge)](lib/imlib/pipeline.c)
 [![Runtime](https://img.shields.io/badge/Runtime-MicroPython%20Zero--Copy-2B2728?style=for-the-badge&logo=python)](modules/)
-[![CI](https://img.shields.io/badge/Renode%201.17-Step%200--6%20Verified-00A86B?style=for-the-badge)](sim/)
+[![CI](https://img.shields.io/badge/Renode%201.17-Step%200--8%20Verified-00A86B?style=for-the-badge)](sim/)
 
 </div>
 
@@ -140,14 +140,17 @@ lcd.display(img)                   # 15 MHz SPI2 实时刷屏
 proto.send_blobs(blobs, seq=csi.frame_seq(), width=img.width(), height=img.height())
 
 # --- Mode B: 零帧缓冲双缓冲行流（20 KB RAM 突破片内限制直接跑 VGA 彩色 / HD 720p！）---
-vga_blobs, st_vga = csi.stream_find_blobs(
+vga_blobs = csi.stream_find_blobs(
     lab_thresholds, framesize=csi.VGA, pixformat=csi.RGB565,
     lab=True, morph=image.MORPH_ERODE
 )
-hd_blobs, st_hd = csi.stream_find_blobs(
+st_vga = csi.stream_stats()
+hd_blobs = csi.stream_find_blobs(
     [(180, 255)], framesize=csi.HD, pixformat=csi.GRAYSCALE
 )
-print("HD 720p:", st_hd["strip_ram_bytes"] // 1024, "KB RAM,", st_hd["total_us"], "us, ovr=", st_hd["overruns"])
+st_hd = csi.stream_stats()
+print("VGA:", len(vga_blobs), "blobs,", st_vga["strip_ram_bytes"] // 1024, "KB RAM")
+print("HD 720p:", len(hd_blobs), "blobs,", st_hd["strip_ram_bytes"] // 1024, "KB RAM,", st_hd["total_us"], "us, ovr=", st_hd["overruns"])
 
 # --- 线回归巡线 (0.59 ms / 1,680 FPS) / Sobel 边缘 / Otsu 二值化 / 免拆线 DFU ---
 # line = img.get_regression([(170, 255, 170, 255, 170, 255)])

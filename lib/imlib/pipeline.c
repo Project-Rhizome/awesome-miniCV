@@ -55,6 +55,7 @@ typedef struct {
     size_t      prev_count;
     uint16_t    next_label;
     uint32_t    runs_total;
+    uint32_t    labels_overflow;
     uint32_t    x_offset;
 } pipe_rle_ctx_t;
 
@@ -122,6 +123,8 @@ static inline void pipe_link_runs_row(pipe_rle_ctx_t *ctx, size_t curr_count, ui
                 a->sum_x             = sum_x;
                 a->sum_y             = sum_y;
                 cr->label            = lbl;
+            } else {
+                ctx->labels_overflow++;
             }
         } else {
             pipe_acc_t *a = &ctx->acc[root];
@@ -749,6 +752,12 @@ MEM_SECTION_ITCM int imlib_fused_find_blobs(
     if (local_cfg.color_space == IMLIB_CS_LAB && img->pixfmt != PIXFORMAT_RGB565) {
         return IMLIB_ERR_INVALID;
     }
+    if (local_cfg.morph_op != IMLIB_MORPH_NONE &&
+        local_cfg.morph_op != IMLIB_MORPH_ERODE &&
+        local_cfg.morph_op != IMLIB_MORPH_DILATE &&
+        local_cfg.morph_op != IMLIB_MORPH_OPEN) {
+        return IMLIB_ERR_INVALID;
+    }
 
     const uint8_t *lut = (img->pixfmt == PIXFORMAT_GRAYSCALE)
                        ? imlib_prepare_gray_lut8(thresholds, num_thresholds)
@@ -974,6 +983,7 @@ MEM_SECTION_ITCM int imlib_fused_find_blobs(
         out_stats->fb_alloc_leaked_bytes = (used_after > used_before) ? (used_after - used_before) : 0U;
         out_stats->runs_processed        = ctx.runs_total;
         out_stats->labels_created        = (uint32_t)(ctx.next_label - 1U);
+        out_stats->labels_overflow       = ctx.labels_overflow;
     }
 
     return IMLIB_OK;
@@ -1009,7 +1019,13 @@ int imlib_stream_begin(
         return IMLIB_ERR_INVALID;
     }
     if (morph_op == IMLIB_MORPH_OPEN) {
-        morph_op = IMLIB_MORPH_ERODE; /* Stream ring uses 5 DTCM slots (NONE/ERODE/DILATE) */
+        /* Stream ring uses 5 DTCM slots (NONE/ERODE/DILATE); reject OPEN explicitly */
+        return IMLIB_ERR_UNSUPPORTED;
+    }
+    if (morph_op != IMLIB_MORPH_NONE &&
+        morph_op != IMLIB_MORPH_ERODE &&
+        morph_op != IMLIB_MORPH_DILATE) {
+        return IMLIB_ERR_INVALID;
     }
 
     const uint32_t nwords     = (w + 31U) >> 5;
@@ -1044,9 +1060,10 @@ int imlib_stream_begin(
 
     ctx->rle_parent[0]    = 0U;
     ctx->rle_max_row_runs = max_row_runs;
-    ctx->rle_prev_count   = 0U;
-    ctx->rle_next_label   = 1U;
-    ctx->rle_runs_total   = 0U;
+    ctx->rle_prev_count      = 0U;
+    ctx->rle_next_label      = 1U;
+    ctx->rle_runs_total      = 0U;
+    ctx->rle_labels_overflow = 0U;
     ctx->w                = w;
     ctx->h                = h;
     ctx->pixfmt           = pixfmt;
@@ -1089,9 +1106,10 @@ void imlib_stream_feed_row(
         .acc          = (pipe_acc_t *)ctx->rle_acc,
         .max_row_runs = ctx->rle_max_row_runs,
         .prev_count   = ctx->rle_prev_count,
-        .next_label   = ctx->rle_next_label,
-        .runs_total   = ctx->rle_runs_total,
-        .x_offset     = 0U,
+        .next_label      = ctx->rle_next_label,
+        .runs_total      = ctx->rle_runs_total,
+        .labels_overflow = ctx->rle_labels_overflow,
+        .x_offset        = 0U,
     };
 
     uint32_t *dtcm_u32 = (uint32_t *)(void *)g_imlib_dtcm_scratch;
@@ -1139,8 +1157,9 @@ void imlib_stream_feed_row(
     ctx->rle_prev_runs  = rle.prev_runs;
     ctx->rle_curr_runs  = rle.curr_runs;
     ctx->rle_prev_count = rle.prev_count;
-    ctx->rle_next_label = rle.next_label;
-    ctx->rle_runs_total = rle.runs_total;
+    ctx->rle_next_label      = rle.next_label;
+    ctx->rle_runs_total      = rle.runs_total;
+    ctx->rle_labels_overflow = rle.labels_overflow;
     ctx->rows_fed++;
 }
 
@@ -1211,6 +1230,7 @@ int imlib_stream_finish(
         out_stats->fb_alloc_leaked_bytes = (used_after > ctx->fb_used_before) ? (used_after - ctx->fb_used_before) : 0U;
         out_stats->runs_processed        = ctx->rle_runs_total;
         out_stats->labels_created        = (uint32_t)(ctx->rle_next_label - 1U);
+        out_stats->labels_overflow       = ctx->rle_labels_overflow;
     }
 
     return IMLIB_OK;

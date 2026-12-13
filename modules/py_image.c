@@ -234,19 +234,45 @@ static void raise_on_imlib_err(int rc) {
 typedef struct {
     mp_obj_base_t base;
     image_t       img;
+    uint32_t      fb_gen;
+    uint8_t       is_csi_fb;
 } py_image_obj_t;
+
+static inline int py_image_is_alive(const py_image_obj_t *self) {
+    if (self->img.data == NULL) {
+        return 0;
+    }
+    if (self->is_csi_fb && self->fb_gen != csi_get_fb_generation()) {
+        return 0;
+    }
+    return 1;
+}
+
+static inline void py_image_require_valid(const py_image_obj_t *self) {
+    if (!py_image_is_alive(self)) {
+        mp_raise_msg(&mp_type_RuntimeError,
+                     MP_ERROR_TEXT("stale Image buffer (invalidated by newer snapshot or csi reconfig)"));
+    }
+}
 
 static void py_image_print(const mp_print_t *print, mp_obj_t self_in, mp_print_kind_t kind) {
     (void)kind;
     const py_image_obj_t *self = MP_OBJ_TO_PTR(self_in);
     mp_printf(print,
-              "Image(w=%u, h=%u, pixfmt=%u, size=%u, ptr=0x%08x)",
+              "Image(w=%u, h=%u, pixfmt=%u, size=%u, ptr=0x%08x%s)",
               (unsigned)self->img.w,
               (unsigned)self->img.h,
               (unsigned)self->img.pixfmt,
               (unsigned)self->img.size,
-              (unsigned)(uintptr_t)self->img.data);
+              (unsigned)(uintptr_t)self->img.data,
+              py_image_is_alive(self) ? "" : ", STALE");
 }
+
+static mp_obj_t py_image_is_valid(mp_obj_t self_in) {
+    const py_image_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    return mp_obj_new_bool(py_image_is_alive(self));
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(py_image_is_valid_obj, py_image_is_valid);
 
 static mp_obj_t py_image_width(mp_obj_t self_in) {
     return mp_obj_new_int_from_uint(((const py_image_obj_t *)MP_OBJ_TO_PTR(self_in))->img.w);
@@ -286,6 +312,7 @@ static mp_obj_t py_image_find_blobs(size_t n_args, const mp_obj_t *pos_args, mp_
     };
 
     const py_image_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    py_image_require_valid(self);
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
                      MP_ARRAY_SIZE(allowed_args), allowed_args, args);
@@ -329,6 +356,7 @@ static mp_obj_t py_image_get_statistics(size_t n_args, const mp_obj_t *pos_args,
     };
 
     const py_image_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    py_image_require_valid(self);
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
                      MP_ARRAY_SIZE(allowed_args), allowed_args, args);
@@ -363,6 +391,7 @@ static mp_obj_t py_image_binary(size_t n_args, const mp_obj_t *pos_args, mp_map_
     };
 
     py_image_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    py_image_require_valid(self);
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
                      MP_ARRAY_SIZE(allowed_args), allowed_args, args);
@@ -389,6 +418,7 @@ static mp_obj_t py_image_morph_common(
     };
 
     py_image_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    py_image_require_valid(self);
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
                      MP_ARRAY_SIZE(allowed_args), allowed_args, args);
@@ -420,6 +450,7 @@ static mp_obj_t py_image_find_edges(size_t n_args, const mp_obj_t *pos_args, mp_
     };
 
     py_image_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    py_image_require_valid(self);
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
                      MP_ARRAY_SIZE(allowed_args), allowed_args, args);
@@ -445,6 +476,7 @@ static mp_obj_t py_image_draw_rectangle(size_t n_args, const mp_obj_t *pos_args,
     };
 
     py_image_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    py_image_require_valid(self);
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
                      MP_ARRAY_SIZE(allowed_args), allowed_args, args);
@@ -473,6 +505,7 @@ static mp_obj_t py_image_draw_cross(size_t n_args, const mp_obj_t *pos_args, mp_
     };
 
     py_image_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    py_image_require_valid(self);
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
                      MP_ARRAY_SIZE(allowed_args), allowed_args, args);
@@ -497,6 +530,7 @@ static mp_obj_t py_image_median(size_t n_args, const mp_obj_t *pos_args, mp_map_
     };
 
     py_image_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    py_image_require_valid(self);
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
                      MP_ARRAY_SIZE(allowed_args), allowed_args, args);
@@ -519,6 +553,7 @@ static mp_obj_t py_image_get_regression(size_t n_args, const mp_obj_t *pos_args,
     };
 
     const py_image_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    py_image_require_valid(self);
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
                      MP_ARRAY_SIZE(allowed_args), allowed_args, args);
@@ -575,6 +610,7 @@ static mp_obj_t py_image_fused_find_blobs(size_t n_args, const mp_obj_t *pos_arg
     };
 
     const py_image_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    py_image_require_valid(self);
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
                      MP_ARRAY_SIZE(allowed_args), allowed_args, args);
@@ -621,6 +657,7 @@ static const mp_rom_map_elem_t py_image_locals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR_size),             MP_ROM_PTR(&py_image_size_obj) },
     { MP_ROM_QSTR(MP_QSTR_format),           MP_ROM_PTR(&py_image_format_obj) },
     { MP_ROM_QSTR(MP_QSTR_data_addr),        MP_ROM_PTR(&py_image_data_addr_obj) },
+    { MP_ROM_QSTR(MP_QSTR_is_valid),         MP_ROM_PTR(&py_image_is_valid_obj) },
     { MP_ROM_QSTR(MP_QSTR_find_blobs),       MP_ROM_PTR(&py_image_find_blobs_obj) },
     { MP_ROM_QSTR(MP_QSTR_fused_find_blobs), MP_ROM_PTR(&py_image_fused_find_blobs_obj) },
     { MP_ROM_QSTR(MP_QSTR_get_statistics),   MP_ROM_PTR(&py_image_get_statistics_obj) },
@@ -644,10 +681,20 @@ MP_DEFINE_CONST_OBJ_TYPE(
 );
 
 mp_obj_t py_image_new(const image_t *img) {
-    /* Only the tiny 24-byte Image wrapper lives in D2 GC heap; pixel data stays
+    /* Only the tiny Image wrapper lives in D2 GC heap; pixel data stays
      * zero-copy in AXI SRAM (_fb_base .. _fb_end). */
     py_image_obj_t *obj = mp_obj_malloc(py_image_obj_t, &py_image_type);
-    obj->img = *img;
+    obj->img       = *img;
+    obj->fb_gen    = 0U;
+    obj->is_csi_fb = 0U;
+    return MP_OBJ_FROM_PTR(obj);
+}
+
+mp_obj_t py_image_new_csi(const image_t *img, uint32_t fb_gen) {
+    py_image_obj_t *obj = mp_obj_malloc(py_image_obj_t, &py_image_type);
+    obj->img       = *img;
+    obj->fb_gen    = fb_gen;
+    obj->is_csi_fb = 1U;
     return MP_OBJ_FROM_PTR(obj);
 }
 
@@ -655,7 +702,9 @@ const image_t *py_image_get_c(mp_obj_t obj) {
     if (!mp_obj_is_type(obj, &py_image_type)) {
         return NULL;
     }
-    return &((const py_image_obj_t *)MP_OBJ_TO_PTR(obj))->img;
+    const py_image_obj_t *self = MP_OBJ_TO_PTR(obj);
+    py_image_require_valid(self);
+    return &self->img;
 }
 
 /* ============================================================================

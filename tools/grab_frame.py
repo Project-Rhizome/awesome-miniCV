@@ -8,12 +8,18 @@ lossless PNG (using pure stdlib zlib, zero external deps), and optionally
 opens a live tkinter preview window (--live).
 """
 
+from __future__ import annotations
+
 import argparse
 import struct
 import sys
 import time
 import zlib
-import serial
+
+try:
+    import serial
+except ImportError:  # Allows --self-test without pyserial installed
+    serial = None
 
 
 def crc16_ccitt(data: bytes, init: int = 0xFFFF) -> int:
@@ -192,12 +198,103 @@ def _mcv_step(mode, scale):
 """
 
 
-def upload_paste(ser: serial.Serial, code: str) -> str:
+MODE_B_REPL_CMD = (
+    "b1=csi.stream_find_blobs([(20,85,22,127,8,127)],framesize=csi.QVGA,pixformat=csi.RGB565,lab=True,morph=image.MORPH_ERODE);"
+    "s1=csi.stream_stats();"
+    "b2=csi.stream_find_blobs([(20,85,22,127,8,127)],framesize=csi.VGA,pixformat=csi.RGB565,lab=True,morph=image.MORPH_ERODE);"
+    "s2=csi.stream_stats();"
+    "b3=csi.stream_find_blobs([(180,255)],framesize=csi.HD,pixformat=csi.GRAYSCALE);"
+    "s3=csi.stream_stats();"
+    "print('MODEB|QVGA:',s1['strip_ram_bytes']//1024,'KB post=',s1['post_frame_us'],'us ovr=',s1['overruns'],'blobs=',len(b1),"
+    "'| VGA:',s2['strip_ram_bytes']//1024,'KB post=',s2['post_frame_us'],'us ovr=',s2['overruns'],'blobs=',len(b2),"
+    "'| HD720p:',s3['strip_ram_bytes']//1024,'KB total=',s3['total_us'],'us ovr=',s3['overruns'],'blobs=',len(b3))"
+)
+
+
+def upload_paste(ser, code: str) -> str:
     ser.read_all()
     ser.write(b"\x05" + code.encode("utf-8") + b"\x04")
     ser.flush()
     time.sleep(0.35)
     return ser.read_all().decode("utf-8", errors="replace")
+
+
+def run_self_test() -> int:
+    """Offline self-test for CRC16, RGB565/Gray decode, frame parser & Mode B command."""
+    # 1. Standard CRC-16/CCITT-FALSE check vector ("123456789" -> 0x29B1)
+    assert crc16_ccitt(b"123456789") == 0x29B1
+
+    # 2. RGB565 LE bit-exact decode (pure R=0xF800, G=0x07E0, B=0x001F, W=0xFFFF)
+    raw_rgb = struct.pack("<HHHH", 0xF800, 0x07E0, 0x001F, 0xFFFF)
+    rgb24 = decode_frame_to_rgb24(2, 2, 3, raw_rgb, swap_bytes=False)
+    assert list(rgb24) == [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]
+
+    # 3. Grayscale decode
+    gray24 = decode_frame_to_rgb24(2, 1, 2, bytes([10, 240]))
+    assert list(gray24) == [10, 10, 10, 240, 240, 240]
+
+    # 4. Simulated UART stream parse + CRC16 verify via grab_one_frame()
+    hdr = struct.pack("<3sHHBBI", b"\xaa\x55\x20", 2, 2, 3, 0, len(raw_rgb))
+    crc = crc16_ccitt(hdr + raw_rgb)
+    wire = b"MCV|TEST\r\n" + hdr + raw_rgb + struct.pack("<H", crc)
+
+    class _MockSerial:
+        def __init__(self, data: bytes) -> None:
+            self._buf = bytearray(data)
+            self.written = bytearray()
+
+        def read_all(self) -> bytes:
+            return b""
+
+        def write(self, b: bytes) -> int:
+            self.written.extend(b)
+            return len(b)
+
+        def flush(self) -> None:
+            pass
+
+        def read(self, n: int) -> bytes:
+            out = bytes(self._buf[:n])
+            del self._buf[:n]
+            return out
+
+    mock = _MockSerial(wire)
+    w, h, pixfmt, payload, meta = grab_one_frame(mock, scale=1, timeout=1.0)
+    assert (w, h, pixfmt) == (2, 2, 3) and payload == raw_rgb and "MCV|TEST" in meta
+
+    # 5. Validate MODE_B_REPL_CMD against the real single-return + stream_stats() API contract
+    class _FakeCsi:
+        QVGA, VGA, HD = 3, 4, 5
+        RGB565, GRAYSCALE = 3, 2
+
+        def __init__(self) -> None:
+            self._last = {}
+
+        def stream_find_blobs(self, th, **kw):
+            fs = kw["framesize"]
+            ram = 10240 if fs == self.QVGA else 20480
+            self._last = {
+                "strip_ram_bytes": ram,
+                "post_frame_us": 50,
+                "total_us": 9000,
+                "overruns": 0,
+                "labels_overflow": 0,
+            }
+            return [object()]  # Single list return, matching modules/py_csi.c
+
+        def stream_stats(self):
+            return dict(self._last)
+
+    class _FakeImage:
+        MORPH_ERODE = 1
+
+    captured = []
+    ns = {"csi": _FakeCsi(), "image": _FakeImage(), "print": lambda *a: captured.append(" ".join(map(str, a)))}
+    exec(MODE_B_REPL_CMD, ns)
+    assert len(captured) == 1 and captured[0].startswith("MODEB|QVGA: 10 KB") and "HD720p: 20 KB" in captured[0]
+
+    print("[PASS] grab_frame.py self-test OK (CRC16 + RGB565/Gray + frame parse + Mode B API)")
+    return 0
 
 
 def main() -> int:
@@ -211,7 +308,13 @@ def main() -> int:
     ap.add_argument("--dump-regs", action="store_true", help="Read key MT9M114 ISP registers")
     ap.add_argument("--no-init", action="store_true", help="Skip csi.init() and capture current sensor state")
     ap.add_argument("--live", action="store_true", help="Open live interactive algorithm inspector window")
+    ap.add_argument("--self-test", action="store_true", help="Run offline protocol/decoder/API self-test")
     args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+    if serial is None:
+        raise RuntimeError("pyserial is required for hardware UART mode (pip install pyserial)")
 
     with serial.Serial(args.port, args.baud, timeout=0.1) as ser:
         wake_repl(ser)
@@ -294,15 +397,7 @@ def main() -> int:
                 mode_b_lbl.configure(text="Running Mode B Zero-FB on STM32H743 (QVGA/VGA/HD720p)...", fg="#d29922")
                 root.update()
                 try:
-                    cmd = (
-                        "b1,s1=csi.stream_find_blobs([(20,85,22,127,8,127)],framesize=csi.QVGA,pixformat=csi.RGB565,lab=True,morph=image.MORPH_ERODE);"
-                        "b2,s2=csi.stream_find_blobs([(20,85,22,127,8,127)],framesize=csi.VGA,pixformat=csi.RGB565,lab=True,morph=image.MORPH_ERODE);"
-                        "b3,s3=csi.stream_find_blobs([(180,255)],framesize=csi.HD,pixformat=csi.GRAYSCALE);"
-                        "print('MODEB|QVGA:',s1['strip_ram_bytes']//1024,'KB',s1['post_frame_us'],'us ovr=',s1['overruns'],'blobs=',len(b1),"
-                        "'| VGA:',s2['strip_ram_bytes']//1024,'KB',s2['post_frame_us'],'us ovr=',s2['overruns'],'blobs=',len(b2),"
-                        "'| HD720p:',s3['strip_ram_bytes']//1024,'KB',s3['total_us'],'us ovr=',s3['overruns'],'blobs=',len(b3))"
-                    )
-                    out = exec_repl(ser, cmd, wait=0.9)
+                    out = exec_repl(ser, MODE_B_REPL_CMD, wait=0.9)
                     line = next((l.strip() for l in out.splitlines() if l.strip().startswith("MODEB|")), out.strip()[:120])
                     mode_b_lbl.configure(text=line, fg="#3fb950")
                 except Exception as exc:
