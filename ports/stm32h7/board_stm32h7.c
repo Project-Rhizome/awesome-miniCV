@@ -10,30 +10,51 @@
 #include <string.h>
 
 /* ============================================================================
- * STM32H743 Silicon Board Layer:
+ * STM32H743 Silicon Board Layer (OpenMV4 H7 R2 & Generic STM32H743):
  *   - Rev V 480 MHz VOS0 Overdrive (fallback 400 MHz VOS1 via macro)
  *   - Cortex-M7 MPU (.d2_dma Non-Cacheable, AXI_SRAM Write-Back) + I/D-Cache
- *   - Non-blocking USART1 TX/RX via DMA1 Stream0/Stream1 + D2 SRAM Ring Buffers
+ *   - BOARD_OPENMV_H7_R2=1 (default):
+ *       * Console/Telemetry UART: USART3 on P4 (PB10 TX) / P5 (PB11 RX) AF7
+ *         (100% conflict-free with LCD Shield SPI2, Light Shield P6, and
+ *          MT9M114 RESET on PA10!)
+ *       * Onboard RGB LEDs: PC0 (Red), PC1 (Green), PC2 (Blue), active-low
+ *   - BOARD_OPENMV_H7_R2=0 (e.g. WeAct MiniSTM32H743):
+ *       * Console/Telemetry UART: USART1 on PA9 (TX) / PA10 (RX) AF7
+ *   - Non-blocking TX/RX via DMA1 Stream0/Stream1 + D2 SRAM Ring Buffers
  * ============================================================================ */
 
 #ifndef STM32H7_ENABLE_VOS0_480MHZ
 #define STM32H7_ENABLE_VOS0_480MHZ  (1)
 #endif
 
-#if STM32H7_ENABLE_VOS0_480MHZ
-/* Rev V 480 MHz: HSI 64 MHz / 4 * 60 / 2 = 480 MHz, AHB = 240 MHz, APB = 120 MHz */
-#define HW_PLL1_N           (60UL)
-#define HW_SYSCLK_HZ        (480000000UL)
-#define HW_APB2_CLK_HZ      (120000000UL)
-#else
-/* Rev Y safe 400 MHz: HSI 64 MHz / 4 * 50 / 2 = 400 MHz, AHB = 200 MHz, APB = 100 MHz */
-#define HW_PLL1_N           (50UL)
-#define HW_SYSCLK_HZ        (400000000UL)
-#define HW_APB2_CLK_HZ      (100000000UL)
+#ifndef BOARD_OPENMV_H7_R2
+#define BOARD_OPENMV_H7_R2          (1)
 #endif
 
-#ifndef HW_USART1_BAUD
-#define HW_USART1_BAUD      (921600UL)
+#if STM32H7_ENABLE_VOS0_480MHZ
+/* Rev V 480 MHz: HSI 64 MHz / 4 * 60 / 2 = 480 MHz, AHB = 240 MHz, APB1/2 = 120 MHz */
+#define HW_PLL1_N           (60UL)
+#define HW_SYSCLK_HZ        (480000000UL)
+#define HW_APB_UART_CLK_HZ  (120000000UL)
+#else
+/* Rev Y safe 400 MHz: HSI 64 MHz / 4 * 50 / 2 = 400 MHz, AHB = 200 MHz, APB1/2 = 100 MHz */
+#define HW_PLL1_N           (50UL)
+#define HW_SYSCLK_HZ        (400000000UL)
+#define HW_APB_UART_CLK_HZ  (100000000UL)
+#endif
+
+#ifndef HW_CONSOLE_BAUD
+#define HW_CONSOLE_BAUD     (921600UL)
+#endif
+
+#if BOARD_OPENMV_H7_R2
+#define CONSOLE_USART       USART3
+#define CONSOLE_DMAMUX_TX   DMAMUX1_REQ_USART3_TX
+#define CONSOLE_DMAMUX_RX   DMAMUX1_REQ_USART3_RX
+#else
+#define CONSOLE_USART       USART1
+#define CONSOLE_DMAMUX_TX   DMAMUX1_REQ_USART1_TX
+#define CONSOLE_DMAMUX_RX   DMAMUX1_REQ_USART1_RX
 #endif
 
 #define UART_TX_RING_SIZE   (2048U)
@@ -59,6 +80,28 @@ static inline void uart_irq_unlock(uint32_t primask) {
     __asm__ volatile("msr primask, %0\n" :: "r"(primask) : "memory");
 }
 
+#if BOARD_OPENMV_H7_R2
+static void board_rgb_led_init(void) {
+    RCC->AHB4ENR |= RCC_AHB4ENR_GPIOCEN;
+    (void)RCC->AHB4ENR;
+
+    /* PC0 (Red), PC1 (Green), PC2 (Blue): Push-Pull Output, Active-Low */
+    GPIOC->MODER  &= ~((3UL << 0) | (3UL << 2) | (3UL << 4));
+    GPIOC->MODER  |=  ((1UL << 0) | (1UL << 2) | (1UL << 4));
+    GPIOC->OTYPER &= ~((1UL << 0) | (1UL << 1) | (1UL << 2));
+    /* All OFF initially (active-low -> set high), then Blue ON to indicate 480 MHz boot */
+    GPIOC->BSRR    = (1UL << 0) | (1UL << 1) | (1UL << (2 + 16));
+}
+
+static inline void board_led_green_toggle(void) {
+    if ((GPIOC->ODR & (1UL << 1)) != 0U) {
+        GPIOC->BSRR = (1UL << (1 + 16)); /* ON (low) */
+    } else {
+        GPIOC->BSRR = (1UL << 1);        /* OFF (high) */
+    }
+}
+#endif
+
 static void uart_dma_kick_tx_locked(void) {
     if (s_tx_dma_busy || s_tx_head == s_tx_tail) {
         return;
@@ -80,14 +123,17 @@ static void uart_dma_kick_tx_locked(void) {
     /* Clear all Stream0 interrupt flags */
     DMA1->LIFCR = 0x3DUL;
 
-    st->PAR  = (uint32_t)(uintptr_t)&USART1->TDR;
+    /* Flush Cortex-M7 write buffer to .d2_dma SRAM before DMA1 reads it! */
+    __asm__ volatile("dsb" ::: "memory");
+
+    st->PAR  = (uint32_t)(uintptr_t)&CONSOLE_USART->TDR;
     st->M0AR = (uint32_t)(uintptr_t)&s_uart_tx_ring[tail];
     st->NDTR = (uint32_t)chunk;
+    st->FCR  = 0U; /* Direct mode, zero stale FIFO bytes */
     st->CR   = DMA_SxCR_DIR_M2P | DMA_SxCR_MINC | DMA_SxCR_TCIE | DMA_SxCR_EN;
 }
 
 void DMA1_Stream0_IRQHandler(void) {
-    /* Clear Stream0 transfer-complete / error flags */
     DMA1->LIFCR = 0x3DUL;
 
     s_tx_tail     = (uint16_t)((s_tx_tail + s_tx_dma_len) % UART_TX_RING_SIZE);
@@ -97,7 +143,37 @@ void DMA1_Stream0_IRQHandler(void) {
     uart_dma_kick_tx_locked();
 }
 
+#define DFU_MAGIC_ADDR      (0x20017FF0UL) /* DTCM (uncached, always clocked at reset, survives SYSRESETREQ) */
+#define DFU_MAGIC_VALUE     (0xDF00B007UL)
+#define STM32H7_ROM_DFU_VT  (0x1FF09800UL) /* ST AN2606 STM32H743 Rev Y/V System Bootloader */
+
+void board_enter_dfu(void) {
+    *(volatile uint32_t *)DFU_MAGIC_ADDR = DFU_MAGIC_VALUE;
+    __asm__ volatile("dsb\nisb" ::: "memory");
+    /* SCB->AIRCR = VECTKEY(0x05FA) | SYSRESETREQ(1 << 2) */
+    *(volatile uint32_t *)0xE000ED0CUL = 0x05FA0004UL;
+    for (;;) {
+        __asm__ volatile("nop");
+    }
+}
+
 void board_early_init(void) {
+    /* 0. Software-requested jump into factory ROM USB DFU right after clean HW reset
+     *    (clocks are default 64 MHz HSI, caches & peripherals are clean at reset!) */
+    if (*(volatile uint32_t *)DFU_MAGIC_ADDR == DFU_MAGIC_VALUE) {
+        *(volatile uint32_t *)DFU_MAGIC_ADDR = 0UL;
+        __asm__ volatile("dsb\nisb" ::: "memory");
+        volatile uint32_t *vt = (volatile uint32_t *)STM32H7_ROM_DFU_VT;
+        uint32_t boot_sp = vt[0];
+        uint32_t boot_pc = vt[1];
+        *(volatile uint32_t *)0xE000ED08UL = STM32H7_ROM_DFU_VT; /* SCB->VTOR */
+        __asm__ volatile(
+            "msr msp, %0\n"
+            "bx  %1\n"
+            :: "r"(boot_sp), "r"(boot_pc) : "memory"
+        );
+    }
+
     /* 1. Configure MPU domain cacheability (.d2_dma Non-Cacheable, AXI Write-Back)
      *    and enable Cortex-M7 L1 I-Cache & D-Cache */
     mpu_configure_stm32h7_domains();
@@ -169,13 +245,30 @@ void board_init(void) {
     s_tx_dma_busy = 0U;
     s_rx_tail = 0U;
 
-    /* Enable GPIOA, DMA1, and USART1 clocks */
-    RCC->AHB4ENR |= RCC_AHB4ENR_GPIOAEN;
     RCC->AHB1ENR |= RCC_AHB1ENR_DMA1EN;
+
+#if BOARD_OPENMV_H7_R2
+    board_rgb_led_init();
+
+    /* Enable GPIOB and USART3 clocks (OpenMV4 H7 R2: P4=PB10 TX, P5=PB11 RX) */
+    RCC->AHB4ENR  |= RCC_AHB4ENR_GPIOBEN;
+    RCC->APB1LENR |= RCC_APB1LENR_USART3EN;
+    (void)RCC->APB1LENR;
+
+    /* Configure PB10 (USART3_TX) and PB11 (USART3_RX) to AF7 */
+    GPIOB->MODER   &= ~((3UL << (10U * 2U)) | (3UL << (11U * 2U)));
+    GPIOB->MODER   |=  ((2UL << (10U * 2U)) | (2UL << (11U * 2U)));
+    GPIOB->OSPEEDR |=  ((3UL << (10U * 2U)) | (3UL << (11U * 2U)));
+    GPIOB->PUPDR   &= ~((3UL << (10U * 2U)) | (3UL << (11U * 2U)));
+    GPIOB->PUPDR   |=  ((1UL << (10U * 2U)) | (1UL << (11U * 2U)));
+    GPIOB->AFRH    &= ~((0xFUL << ((10U - 8U) * 4U)) | (0xFUL << ((11U - 8U) * 4U)));
+    GPIOB->AFRH    |=  ((7UL   << ((10U - 8U) * 4U)) | (7UL   << ((11U - 8U) * 4U)));
+#else
+    /* Enable GPIOA and USART1 clocks (PA9 TX, PA10 RX) */
+    RCC->AHB4ENR |= RCC_AHB4ENR_GPIOAEN;
     RCC->APB2ENR |= RCC_APB2ENR_USART1EN;
     (void)RCC->APB2ENR;
 
-    /* Configure PA9 (USART1_TX) and PA10 (USART1_RX) to AF7 */
     GPIOA->MODER   &= ~((3UL << (9U * 2U)) | (3UL << (10U * 2U)));
     GPIOA->MODER   |=  ((2UL << (9U * 2U)) | (2UL << (10U * 2U)));
     GPIOA->OSPEEDR |=  ((3UL << (9U * 2U)) | (3UL << (10U * 2U)));
@@ -183,10 +276,11 @@ void board_init(void) {
     GPIOA->PUPDR   |=  ((1UL << (9U * 2U)) | (1UL << (10U * 2U)));
     GPIOA->AFRH    &= ~((0xFUL << ((9U - 8U) * 4U)) | (0xFUL << ((10U - 8U) * 4U)));
     GPIOA->AFRH    |=  ((7UL   << ((9U - 8U) * 4U)) | (7UL   << ((10U - 8U) * 4U)));
+#endif
 
-    /* Route DMAMUX1 Channel 0 -> USART1_TX, Channel 1 -> USART1_RX */
-    DMAMUX1->CCR[0] = DMAMUX1_REQ_USART1_TX;
-    DMAMUX1->CCR[1] = DMAMUX1_REQ_USART1_RX;
+    /* Route DMAMUX1 Channel 0 -> TX, Channel 1 -> RX */
+    DMAMUX1->CCR[0] = CONSOLE_DMAMUX_TX;
+    DMAMUX1->CCR[1] = CONSOLE_DMAMUX_RX;
 
     /* Start circular RX DMA on DMA1 Stream1 into D2 Non-Cacheable ring buffer */
     DMA_Stream_TypeDef *rx_st = &DMA1->STREAM[1];
@@ -194,7 +288,7 @@ void board_init(void) {
     while ((rx_st->CR & DMA_SxCR_EN) != 0U) {
     }
     DMA1->LIFCR = (0x3DUL << 6);
-    rx_st->PAR  = (uint32_t)(uintptr_t)&USART1->RDR;
+    rx_st->PAR  = (uint32_t)(uintptr_t)&CONSOLE_USART->RDR;
     rx_st->M0AR = (uint32_t)(uintptr_t)s_uart_rx_ring;
     rx_st->NDTR = UART_RX_RING_SIZE;
     rx_st->CR   = DMA_SxCR_DIR_P2M | DMA_SxCR_CIRC | DMA_SxCR_MINC | DMA_SxCR_EN;
@@ -202,12 +296,12 @@ void board_init(void) {
     /* Enable DMA1 Stream0 IRQ in NVIC for non-blocking TX chaining */
     NVIC_ISER[NVIC_IRQ_DMA1_STREAM0 >> 5] = (1UL << (NVIC_IRQ_DMA1_STREAM0 & 31U));
 
-    /* Configure USART1 with DMA TX + RX enabled */
-    USART1->CR1 = 0U;
-    USART1->CR2 = 0U;
-    USART1->CR3 = USART_CR3_DMAT | USART_CR3_DMAR;
-    USART1->BRR = (HW_APB2_CLK_HZ + (HW_USART1_BAUD / 2U)) / HW_USART1_BAUD;
-    USART1->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_UE;
+    /* Configure Console USART with DMA TX + RX enabled */
+    CONSOLE_USART->CR1 = 0U;
+    CONSOLE_USART->CR2 = 0U;
+    CONSOLE_USART->CR3 = USART_CR3_DMAT | USART_CR3_DMAR;
+    CONSOLE_USART->BRR = (HW_APB_UART_CLK_HZ + (HW_CONSOLE_BAUD / 2U)) / HW_CONSOLE_BAUD;
+    CONSOLE_USART->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_UE;
 }
 
 void board_uart_putc(char c) {
@@ -216,7 +310,6 @@ void board_uart_putc(char c) {
 }
 
 int board_uart_getc(void) {
-    /* Poll circular DMA1 Stream1 RX ring head without blocking TX */
     for (;;) {
         uint16_t rx_head = (uint16_t)((UART_RX_RING_SIZE - (uint16_t)DMA1->STREAM[1].NDTR) % UART_RX_RING_SIZE);
         if (rx_head != s_rx_tail) {
@@ -229,35 +322,53 @@ int board_uart_getc(void) {
 }
 
 void board_uart_write_raw(const uint8_t *buf, size_t len) {
-    for (size_t i = 0U; i < len; ++i) {
-        for (;;) {
-            uint32_t key = uart_irq_lock();
+    size_t i = 0U;
+    while (i < len) {
+        uint32_t key = uart_irq_lock();
+        while (i < len) {
             uint16_t next_head = (uint16_t)((s_tx_head + 1U) % UART_TX_RING_SIZE);
-            if (next_head != s_tx_tail) {
-                s_uart_tx_ring[s_tx_head] = buf[i];
-                s_tx_head = next_head;
-                uart_dma_kick_tx_locked();
-                uart_irq_unlock(key);
+            if (next_head == s_tx_tail) {
                 break;
             }
-            uart_irq_unlock(key);
-            /* Ring temporarily full: sleep until DMA1_Stream0_IRQ frees space */
+            s_uart_tx_ring[s_tx_head] = buf[i++];
+            s_tx_head = next_head;
+        }
+        uart_dma_kick_tx_locked();
+        uart_irq_unlock(key);
+        if (i < len) {
             __asm__ volatile("wfi");
         }
     }
 }
 
 void board_uart_write(const char *buf, size_t len) {
+    uint8_t tmp[128];
+    size_t n = 0U;
     for (size_t i = 0U; i < len; ++i) {
         if (buf[i] == '\n') {
-            board_uart_putc('\r');
+            if (n + 2U > sizeof(tmp)) {
+                board_uart_write_raw(tmp, n);
+                n = 0U;
+            }
+            tmp[n++] = '\r';
+            tmp[n++] = '\n';
+        } else {
+            if (n + 1U > sizeof(tmp)) {
+                board_uart_write_raw(tmp, n);
+                n = 0U;
+            }
+            tmp[n++] = (uint8_t)buf[i];
         }
-        board_uart_putc(buf[i]);
+    }
+    if (n > 0U) {
+        board_uart_write_raw(tmp, n);
     }
 }
 
 const char *board_target_name(void) {
-#if STM32H7_ENABLE_VOS0_480MHZ
+#if BOARD_OPENMV_H7_R2
+    return "TARGET_STM32H7_HW (OpenMV4 H7 R2 480MHz VOS0 + USART3 P4/P5 + MT9M114)";
+#elif STM32H7_ENABLE_VOS0_480MHZ
     return "TARGET_STM32H7_HW (STM32H743 RevV 480MHz VOS0 + Cache + DMA UART)";
 #else
     return "TARGET_STM32H7_HW (STM32H743 400MHz VOS1 + Cache + DMA UART)";
@@ -289,6 +400,11 @@ void board_set_systick_callback(board_systick_cb_t cb) {
 
 void SysTick_Handler(void) {
     uint32_t now = ++s_tick_ms;
+#if BOARD_OPENMV_H7_R2
+    if ((now % 500U) == 0U) {
+        board_led_green_toggle();
+    }
+#endif
     board_systick_cb_t cb = s_systick_cb;
     if (cb != NULL) {
         cb(now);

@@ -107,6 +107,10 @@ void board_set_systick_callback(board_systick_cb_t cb) {
     s_systick_cb = cb;
 }
 
+void board_enter_dfu(void) {
+    /* No-op in Renode simulation */
+}
+
 void SysTick_Handler(void) {
     uint32_t now = ++s_tick_ms;
     board_systick_cb_t cb = s_systick_cb;

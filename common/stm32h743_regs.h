@@ -11,20 +11,30 @@
 
 /* Peripheral Base Addresses */
 #define PERIPH_BASE         (0x40000000UL)
+#define APB1PERIPH_BASE     (0x40000000UL)
 #define APB2PERIPH_BASE     (0x40010000UL)
 #define AHB1PERIPH_BASE     (0x40020000UL)
 #define AHB2PERIPH_BASE     (0x48020000UL)
 #define AHB3PERIPH_BASE     (0x52000000UL)
 #define AHB4PERIPH_BASE     (0x58020000UL)
 
+#define USART3_BASE         (APB1PERIPH_BASE + 0x4800UL) /* 0x40004800 */
+#define I2C1_BASE           (APB1PERIPH_BASE + 0x5400UL) /* 0x40005400 */
+#define TIM1_BASE           (APB2PERIPH_BASE + 0x0000UL) /* 0x40010000 */
 #define USART1_BASE         (APB2PERIPH_BASE + 0x1000UL) /* 0x40011000 */
 #define DMA1_BASE           (AHB1PERIPH_BASE + 0x0000UL) /* 0x40020000 */
+#define DMA2_BASE           (AHB1PERIPH_BASE + 0x0400UL) /* 0x40020400 */
 #define DMAMUX1_BASE        (AHB1PERIPH_BASE + 0x0800UL) /* 0x40020800 */
+#define DCMI_BASE           (AHB2PERIPH_BASE + 0x0000UL) /* 0x48020000 */
 #define DMA2D_BASE          (AHB3PERIPH_BASE + 0x1000UL) /* 0x52001000 */
 #define FLASH_R_BASE        (AHB3PERIPH_BASE + 0x2000UL) /* 0x52002000 */
 #define JPEG_BASE           (AHB3PERIPH_BASE + 0x3000UL) /* 0x52003000 */
 #define SYSCFG_BASE         (0x58000400UL)
 #define GPIOA_BASE          (AHB4PERIPH_BASE + 0x0000UL) /* 0x58020000 */
+#define GPIOB_BASE          (AHB4PERIPH_BASE + 0x0400UL) /* 0x58020400 */
+#define GPIOC_BASE          (AHB4PERIPH_BASE + 0x0800UL) /* 0x58020800 */
+#define GPIOD_BASE          (AHB4PERIPH_BASE + 0x0C00UL) /* 0x58020C00 */
+#define GPIOE_BASE          (AHB4PERIPH_BASE + 0x1000UL) /* 0x58021000 */
 #define RCC_BASE            (AHB4PERIPH_BASE + 0x4400UL) /* 0x58024400 */
 #define PWR_BASE            (AHB4PERIPH_BASE + 0x4800UL) /* 0x58024800 */
 
@@ -132,7 +142,16 @@ typedef struct {
 #define RCC_AHB3ENR_DMA2DEN     (1UL << 4)
 #define RCC_AHB3ENR_JPGDECEN    (1UL << 5)
 #define RCC_AHB1ENR_DMA1EN      (1UL << 0)
+#define RCC_AHB1ENR_DMA2EN      (1UL << 1)
+#define RCC_AHB2ENR_DCMIEN      (1UL << 0)
 #define RCC_AHB4ENR_GPIOAEN     (1UL << 0)
+#define RCC_AHB4ENR_GPIOBEN     (1UL << 1)
+#define RCC_AHB4ENR_GPIOCEN     (1UL << 2)
+#define RCC_AHB4ENR_GPIODEN     (1UL << 3)
+#define RCC_AHB4ENR_GPIOEEN     (1UL << 4)
+#define RCC_APB1LENR_USART3EN   (1UL << 18)
+#define RCC_APB1LENR_I2C1EN     (1UL << 21)
+#define RCC_APB2ENR_TIM1EN      (1UL << 0)
 #define RCC_APB2ENR_USART1EN    (1UL << 4)
 #define RCC_APB4ENR_SYSCFGEN    (1UL << 1)
 
@@ -164,6 +183,10 @@ typedef struct {
 } GPIO_TypeDef;
 
 #define GPIOA               ((GPIO_TypeDef *)GPIOA_BASE)
+#define GPIOB               ((GPIO_TypeDef *)GPIOB_BASE)
+#define GPIOC               ((GPIO_TypeDef *)GPIOC_BASE)
+#define GPIOD               ((GPIO_TypeDef *)GPIOD_BASE)
+#define GPIOE               ((GPIO_TypeDef *)GPIOE_BASE)
 
 /* ----------------------------------------------------------------------------
  * USART Registers (STM32H743 / STM32F7 compatible, 0x40011000)
@@ -184,6 +207,7 @@ typedef struct {
 } USART_TypeDef;
 
 #define USART1              ((USART_TypeDef *)USART1_BASE)
+#define USART3              ((USART_TypeDef *)USART3_BASE)
 
 #define USART_CR1_UE        (1UL << 0)  /* USART Enable                */
 #define USART_CR1_RE        (1UL << 2)  /* Receiver Enable             */
@@ -221,6 +245,7 @@ typedef struct {
 } DMAMUX_TypeDef;
 
 #define DMA1                    ((DMA_TypeDef *)DMA1_BASE)
+#define DMA2                    ((DMA_TypeDef *)DMA2_BASE)
 #define DMAMUX1                 ((DMAMUX_TypeDef *)DMAMUX1_BASE)
 
 #define DMA_SxCR_EN             (1UL << 0)
@@ -229,13 +254,124 @@ typedef struct {
 #define DMA_SxCR_DIR_M2P        (1UL << 6)
 #define DMA_SxCR_CIRC           (1UL << 8)
 #define DMA_SxCR_MINC           (1UL << 10)
+#define DMA_SxCR_PSIZE_32       (2UL << 11)
+#define DMA_SxCR_MSIZE_32       (2UL << 13)
+#define DMA_SxCR_PL_HIGH        (2UL << 16)
+#define DMA_SxCR_DBM            (1UL << 18)
+#define DMA_SxFCR_DMDIS         (1UL << 2)
+#define DMA_SxFCR_FTH_FULL      (3UL << 0)
 
 #define DMAMUX1_REQ_USART1_RX   (41UL)
 #define DMAMUX1_REQ_USART1_TX   (42UL)
+#define DMAMUX1_REQ_USART3_RX   (45UL)
+#define DMAMUX1_REQ_USART3_TX   (46UL)
+#define DMAMUX1_REQ_DCMI        (75UL)
 
 /* NVIC Interrupt Set-Enable Registers */
 #define NVIC_ISER               ((volatile uint32_t *)0xE000E100UL)
 #define NVIC_IRQ_DMA1_STREAM0   (11U)
+#define NVIC_IRQ_DMA2_STREAM1   (57U)
+#define NVIC_IRQ_DCMI           (78U)
+
+/* ----------------------------------------------------------------------------
+ * I2C1 Registers (STM32H743, 0x40005400) — SCCB Camera Control Bus
+ * ---------------------------------------------------------------------------- */
+typedef struct {
+    __IO uint32_t CR1;      /* 0x00 */
+    __IO uint32_t CR2;      /* 0x04 */
+    __IO uint32_t OAR1;     /* 0x08 */
+    __IO uint32_t OAR2;     /* 0x0C */
+    __IO uint32_t TIMINGR;  /* 0x10 */
+    __IO uint32_t TIMEOUTR; /* 0x14 */
+    __IO uint32_t ISR;      /* 0x18 */
+    __IO uint32_t ICR;      /* 0x1C */
+    __IO uint32_t PECR;     /* 0x20 */
+    __IO uint32_t RXDR;     /* 0x24 */
+    __IO uint32_t TXDR;     /* 0x28 */
+} I2C_TypeDef;
+
+#define I2C1                    ((I2C_TypeDef *)I2C1_BASE)
+#define I2C_CR1_PE              (1UL << 0)
+#define I2C_CR2_RD_WRN          (1UL << 10)
+#define I2C_CR2_START           (1UL << 13)
+#define I2C_CR2_STOP            (1UL << 14)
+#define I2C_CR2_NBYTES_Pos      (16U)
+#define I2C_CR2_AUTOEND         (1UL << 25)
+#define I2C_ISR_TXIS            (1UL << 1)
+#define I2C_ISR_RXNE            (1UL << 2)
+#define I2C_ISR_NACKF           (1UL << 4)
+#define I2C_ISR_STOPF           (1UL << 5)
+#define I2C_ISR_TC              (1UL << 6)
+#define I2C_ISR_BUSY            (1UL << 15)
+#define I2C_ICR_NACKCF          (1UL << 4)
+#define I2C_ICR_STOPCF          (1UL << 5)
+
+/* ----------------------------------------------------------------------------
+ * TIM1 Advanced Timer Registers (0x40010000) — 24 MHz Camera XCLK on PA8
+ * ---------------------------------------------------------------------------- */
+typedef struct {
+    __IO uint32_t CR1;      /* 0x00 */
+    __IO uint32_t CR2;      /* 0x04 */
+    __IO uint32_t SMCR;     /* 0x08 */
+    __IO uint32_t DIER;     /* 0x0C */
+    __IO uint32_t SR;       /* 0x10 */
+    __IO uint32_t EGR;      /* 0x14 */
+    __IO uint32_t CCMR1;    /* 0x18 */
+    __IO uint32_t CCMR2;    /* 0x1C */
+    __IO uint32_t CCER;     /* 0x20 */
+    __IO uint32_t CNT;      /* 0x24 */
+    __IO uint32_t PSC;      /* 0x28 */
+    __IO uint32_t ARR;      /* 0x2C */
+    __IO uint32_t RCR;      /* 0x30 */
+    __IO uint32_t CCR1;     /* 0x34 */
+    __IO uint32_t CCR2;     /* 0x38 */
+    __IO uint32_t CCR3;     /* 0x3C */
+    __IO uint32_t CCR4;     /* 0x40 */
+    __IO uint32_t BDTR;     /* 0x44 */
+} TIM_TypeDef;
+
+#define TIM1                    ((TIM_TypeDef *)TIM1_BASE)
+#define TIM_CR1_CEN             (1UL << 0)
+#define TIM_CR1_ARPE            (1UL << 7)
+#define TIM_EGR_UG              (1UL << 0)
+#define TIM_CCMR1_OC1PE         (1UL << 3)
+#define TIM_CCMR1_OC1M_PWM1     (6UL << 4)
+#define TIM_CCER_CC1E           (1UL << 0)
+#define TIM_BDTR_MOE            (1UL << 15)
+
+/* ----------------------------------------------------------------------------
+ * DCMI Digital Camera Interface Registers (0x48020000)
+ * ---------------------------------------------------------------------------- */
+typedef struct {
+    __IO uint32_t CR;       /* 0x00: Control */
+    __IO uint32_t SR;       /* 0x04: Status */
+    __IO uint32_t RIS;      /* 0x08: Raw Interrupt Status */
+    __IO uint32_t IER;      /* 0x0C: Interrupt Enable */
+    __IO uint32_t MIS;      /* 0x10: Masked Interrupt Status */
+    __IO uint32_t ICR;      /* 0x14: Interrupt Clear */
+    __IO uint32_t ESCR;     /* 0x18: Embedded Sync Code */
+    __IO uint32_t ESUR;     /* 0x1C: Embedded Sync Unmask */
+    __IO uint32_t CWSTRT;   /* 0x20: Crop Window Start */
+    __IO uint32_t CWSIZE;   /* 0x24: Crop Window Size */
+    __IO uint32_t DR;       /* 0x28: Data Register (32-bit FIFO) */
+} DCMI_TypeDef;
+
+#define DCMI                    ((DCMI_TypeDef *)DCMI_BASE)
+#define DCMI_CR_CAPTURE         (1UL << 0)
+#define DCMI_CR_CM_SNAPSHOT     (1UL << 1)
+#define DCMI_CR_CROP            (1UL << 2)
+#define DCMI_CR_PCKPOL          (1UL << 5)
+#define DCMI_CR_HSPOL           (1UL << 6)
+#define DCMI_CR_VSPOL           (1UL << 7)
+#define DCMI_CR_ENABLE          (1UL << 14)
+#define DCMI_CR_BSM_1_OF_2      (1UL << 16) /* Capture every other byte (YUV422 -> Y8!) */
+#define DCMI_CR_OEBS_ODD        (1UL << 18) /* Select odd byte when BSM=1_OF_2 */
+#define DCMI_IER_FRAME_IE       (1UL << 0)
+#define DCMI_IER_OVR_IE         (1UL << 1)
+#define DCMI_IER_VSYNC_IE       (1UL << 3)
+#define DCMI_MIS_FRAME_MIS      (1UL << 0)
+#define DCMI_MIS_OVR_MIS        (1UL << 1)
+#define DCMI_ICR_ALL            (0x1FUL)
 
 /* ----------------------------------------------------------------------------
  * DMA2D Chrom-ART Hardware 2D Accelerator (0x52001000)

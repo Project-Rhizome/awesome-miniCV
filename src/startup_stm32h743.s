@@ -131,6 +131,8 @@ Default_Handler:
     WEAK_IRQ PendSV_Handler
     WEAK_IRQ SysTick_Handler
     WEAK_IRQ DMA1_Stream0_IRQHandler
+    WEAK_IRQ DMA2_Stream1_IRQHandler
+    WEAK_IRQ DCMI_IRQHandler
 
 /* ----------------------------------------------------------------------------
  * STM32H743 Vector Table (placed at 0x08000000)
@@ -160,8 +162,16 @@ g_pfnVectors:
     .rept 11
     .word Default_Handler
     .endr
-    .word DMA1_Stream0_IRQHandler   /* IRQ 11: DMA1 Stream0 (USART1 TX DMA) */
-    .rept 138
+    .word DMA1_Stream0_IRQHandler   /* IRQ 11: DMA1 Stream0 (Console UART TX DMA) */
+    .rept 45
+    .word Default_Handler
+    .endr
+    .word DMA2_Stream1_IRQHandler   /* IRQ 57: DMA2 Stream1 (DCMI Camera DMA)     */
+    .rept 20
+    .word Default_Handler
+    .endr
+    .word DCMI_IRQHandler           /* IRQ 78: DCMI Frame / VSYNC / Overrun       */
+    .rept 71
     .word Default_Handler
     .endr
 

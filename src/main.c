@@ -1,5 +1,6 @@
 #include "board.h"
 #include "fb_alloc.h"
+#include "imlib.h"
 #include "mem_layout.h"
 #include "mpy_runtime.h"
 #include "omv_csi.h"
@@ -21,6 +22,7 @@ extern int test_memory(void);
 extern int run_step3_imlib_and_protocol_test(void);
 extern void run_imlib_benchmarks(void);
 
+#if !defined(TARGET_STM32H7_HW)
 static const char k_step4_and_step5_boot_script[] =
     "import gc\n"
     "import csi\n"
@@ -128,6 +130,7 @@ static const char k_step4_and_step5_boot_script[] =
     "gc.collect()\n"
     "print('[PY] Post-GC gc.mem_free =', gc.mem_free(), 'B')\n"
     "print('[PASS] Step6 Fused Pipeline & OpenMV Features OK')\n";
+#endif
 
 static void print_region(const char *name, const void *start, const void *end, const char *role) {
     uintptr_t s = mem_addr(start);
@@ -218,6 +221,7 @@ static int run_step0_self_checks(void) {
     return ok;
 }
 
+#if !defined(TARGET_STM32H7_HW)
 static uint32_t compute_byte_checksum(const uint8_t *data, size_t len) {
     uint32_t sum = 0U;
     for (size_t i = 0U; i < len; ++i) {
@@ -307,8 +311,73 @@ static int run_step2_virtual_csi_test(void) {
     }
     return ok;
 }
+#endif
 
 #endif /* MINORCV_ENABLE_SELF_TESTS */
+
+#if defined(TARGET_STM32H7_HW)
+static void run_hw_live_camera_bringup(void) {
+    printf("\n=== OpenMV4 H7 R2 Real Hardware MT9M114 Bring-Up ===\n");
+    board_systick_init();
+
+    int rc = csi_init();
+    printf("  csi_init() -> rc=%d, backend=%s\n", rc, csi_get_backend_name());
+    if (rc != CSI_OK) {
+        printf("  [WARN] MT9M114 probe failed (check sensor module seating)\n");
+        return;
+    }
+
+    if (csi_set_pixformat(PIXFORMAT_RGB565) == CSI_OK &&
+        csi_set_framesize(FRAMESIZE_QVGA) == CSI_OK) {
+        printf("  QVGA RGB565 buffers=%lu, fb_avail=%lu KB\n",
+               (unsigned long)csi_get_buffer_count(),
+               (unsigned long)(fb_avail() / 1024U));
+
+        for (uint32_t i = 0U; i < 3U; ++i) {
+            image_t img;
+            uint32_t t0 = board_millis();
+            rc = csi_snapshot(&img, 1000U);
+            uint32_t dt = board_millis() - t0;
+            if (rc == CSI_OK) {
+                imlib_statistics_t st;
+                (void)imlib_get_statistics(&img, NULL, &st);
+                printf("  [LIVE QVGA #%lu] %lux%lu (%lu KB) dt=%lums luma(min=%u mean=%u max=%u otsu=%u)\n",
+                       (unsigned long)(i + 1U),
+                       (unsigned long)img.w, (unsigned long)img.h,
+                       (unsigned long)(img.size / 1024U),
+                       (unsigned long)dt,
+                       (unsigned)st.min_val, (unsigned)st.mean,
+                       (unsigned)st.max_val, (unsigned)st.otsu_threshold);
+            } else {
+                printf("  [LIVE QVGA #%lu] csi_snapshot rc=%d\n", (unsigned long)(i + 1U), rc);
+                break;
+            }
+        }
+    }
+
+    if (csi_set_pixformat(PIXFORMAT_GRAYSCALE) == CSI_OK &&
+        csi_set_framesize(FRAMESIZE_VGA) == CSI_OK) {
+        image_t vga;
+        uint32_t t0 = board_millis();
+        rc = csi_snapshot(&vga, 1000U);
+        uint32_t dt = board_millis() - t0;
+        if (rc == CSI_OK) {
+            imlib_statistics_t st;
+            (void)imlib_get_statistics(&vga, NULL, &st);
+            printf("  [LIVE VGA  #1] %lux%lu (%lu KB) dt=%lums luma(min=%u mean=%u max=%u otsu=%u)\n",
+                   (unsigned long)vga.w, (unsigned long)vga.h,
+                   (unsigned long)(vga.size / 1024U),
+                   (unsigned long)dt,
+                   (unsigned)st.min_val, (unsigned)st.mean,
+                   (unsigned)st.max_val, (unsigned)st.otsu_threshold);
+        } else {
+            printf("  [LIVE VGA  #1] csi_snapshot rc=%d\n", rc);
+        }
+    }
+
+    csi_deinit();
+}
+#endif
 
 int main(void) {
     /* Touch DTCM hot sentinel so linker keeps section non-empty */
@@ -339,6 +408,13 @@ int main(void) {
     /* Step 1: AXI SRAM fb_alloc & multi-buffered Framebuffer self-test */
     (void)test_memory();
 
+#if defined(TARGET_STM32H7_HW)
+    /* Real silicon bring-up: MT9M114 live capture + apples-to-apples 480 MHz DWT benchmark */
+    run_hw_live_camera_bringup();
+    run_imlib_benchmarks();
+    printf("\n=== OpenMV4 H7 R2 MicroPython REPL Ready (USART3 P4/P5 @ 921600) ===\n");
+    mpy_runtime_init();
+#else
     /* Step 2: Asynchronous Virtual CSI capture pipeline test (5 frames) */
     (void)run_step2_virtual_csi_test();
 
@@ -359,6 +435,7 @@ int main(void) {
     if (mpy_runtime_exec_str(k_step4_and_step5_boot_script) != 0) {
         printf("\n[FAIL] Step4/Step5 MicroPython Script Execution Failed!\n");
     }
+#endif
 #else
     /* Clean application mode: boot directly into MicroPython VM + REPL */
     board_systick_init();

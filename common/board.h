@@ -32,4 +32,7 @@ void board_systick_init(void);
 uint32_t board_millis(void);
 void board_set_systick_callback(board_systick_cb_t cb);
 
+/* Reboot cleanly into STM32H743 factory ROM USB DFU bootloader (0x1FF09800) */
+void board_enter_dfu(void);
+
 #endif /* MINORCV_BOARD_H */

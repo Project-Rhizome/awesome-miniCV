@@ -1,4 +1,5 @@
 #include "py_image.h"
+#include "board.h"
 #include "omv_csi.h"
 
 #include "py/mperrno.h"
@@ -79,6 +80,13 @@ static mp_obj_t py_csi_frame_seq(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(py_csi_frame_seq_obj, py_csi_frame_seq);
 
+/* csi.dfu() -> reboot into STM32H743 factory ROM USB DFU bootloader */
+static mp_obj_t py_csi_dfu(void) {
+    board_enter_dfu();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(py_csi_dfu_obj, py_csi_dfu);
+
 static const mp_rom_map_elem_t csi_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__),      MP_ROM_QSTR(MP_QSTR_csi) },
     { MP_ROM_QSTR(MP_QSTR_init),          MP_ROM_PTR(&py_csi_init_obj) },
@@ -87,6 +95,7 @@ static const mp_rom_map_elem_t csi_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_set_framesize), MP_ROM_PTR(&py_csi_set_framesize_obj) },
     { MP_ROM_QSTR(MP_QSTR_snapshot),      MP_ROM_PTR(&py_csi_snapshot_obj) },
     { MP_ROM_QSTR(MP_QSTR_frame_seq),     MP_ROM_PTR(&py_csi_frame_seq_obj) },
+    { MP_ROM_QSTR(MP_QSTR_dfu),           MP_ROM_PTR(&py_csi_dfu_obj) },
 
     /* Pixel format & framesize constants */
     { MP_ROM_QSTR(MP_QSTR_GRAYSCALE),     MP_ROM_INT(PIXFORMAT_GRAYSCALE) },
