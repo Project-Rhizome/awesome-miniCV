@@ -1,4 +1,5 @@
 #include "imlib.h"
+#include "imlib_dtcm.h"
 #include "arm_dsp.h"
 #include "fb_alloc.h"
 #include "mem_layout.h"
@@ -7,14 +8,14 @@
 #include <string.h>
 
 /* ============================================================================
- * OpenMV-Style Feature & Noise-Reduction Primitives (lib/imlib/features.c)
+ * Physical-Limit Feature & Noise-Reduction Primitives (lib/imlib/features.c)
  *
- *   1. imlib_median_3x3()     : Optimal 19-comparator sorting network over a
- *                               3-row L1 sliding buffer (kills salt-and-pepper
- *                               noise while preserving sharp blob edges).
- *   2. imlib_get_regression() : Single-pass OLS linear regression line tracker
- *                               with zero extra memory (classic OpenMV line
- *                               follower returning x1,y1,x2,y2,theta,rho,mag).
+ *   1. imlib_median_3x3()     : Branchless 4-pixel parallel SIMD 19-comparator
+ *                               sorting network (USUB8 + SEL + SEL) over a
+ *                               0-wait DTCM 3-row sliding buffer.
+ *   2. imlib_get_regression() : Integer-moment single-pass OLS line tracker
+ *                               with 64 KB DTCM direct RGB565 LUT + 4-pixel
+ *                               zero-skip (zero FPU ops in inner pixel loop!).
  * ============================================================================ */
 
 #define SORT2(a, b) do { if ((a) > (b)) { uint8_t _t = (a); (a) = (b); (b) = _t; } } while (0)
@@ -31,6 +32,22 @@ static inline uint8_t median9_u8(
     SORT2(p3, p6); SORT2(p1, p4); SORT2(p2, p5);
     SORT2(p4, p7); SORT2(p4, p2); SORT2(p6, p4);
     SORT2(p4, p2);
+    return p4;
+}
+
+/* 4-pixel parallel branchless 3x3 median via ARMv7E-M USUB8 + SEL + SEL */
+static inline uint32_t median9_4x_u8(
+    uint32_t p0, uint32_t p1, uint32_t p2,
+    uint32_t p3, uint32_t p4, uint32_t p5,
+    uint32_t p6, uint32_t p7, uint32_t p8
+) {
+    arm_sort2_4x_u8(&p1, &p2); arm_sort2_4x_u8(&p4, &p5); arm_sort2_4x_u8(&p7, &p8);
+    arm_sort2_4x_u8(&p0, &p1); arm_sort2_4x_u8(&p3, &p4); arm_sort2_4x_u8(&p6, &p7);
+    arm_sort2_4x_u8(&p1, &p2); arm_sort2_4x_u8(&p4, &p5); arm_sort2_4x_u8(&p7, &p8);
+    arm_sort2_4x_u8(&p0, &p3); arm_sort2_4x_u8(&p5, &p8); arm_sort2_4x_u8(&p4, &p7);
+    arm_sort2_4x_u8(&p3, &p6); arm_sort2_4x_u8(&p1, &p4); arm_sort2_4x_u8(&p2, &p5);
+    arm_sort2_4x_u8(&p4, &p7); arm_sort2_4x_u8(&p4, &p2); arm_sort2_4x_u8(&p6, &p4);
+    arm_sort2_4x_u8(&p4, &p2);
     return p4;
 }
 
@@ -53,20 +70,23 @@ MEM_SECTION_ITCM int imlib_median_3x3(
         return IMLIB_OK;
     }
 
-    if (fb_alloc_mark() != 0) {
-        return IMLIB_ERR_NOMEM;
-    }
-
     const uint32_t stride = img->w;
     const uint32_t rw     = r.w;
     const uint32_t rh     = r.h;
+    int used_fb           = 0;
 
     if (img->pixfmt == PIXFORMAT_GRAYSCALE) {
-        uint8_t *ring = (uint8_t *)fb_alloc(3U * (size_t)rw);
-        if (ring == NULL) {
-            fb_alloc_free_till_mark();
-            return IMLIB_ERR_NOMEM;
+        const size_t ring_bytes = 3U * (size_t)rw;
+        uint8_t *ring;
+        if (ring_bytes <= IMLIB_DTCM_SCRATCH_BYTES) {
+            ring = g_imlib_dtcm_scratch;
+        } else {
+            if (fb_alloc_mark() != 0) { return IMLIB_ERR_NOMEM; }
+            used_fb = 1;
+            ring = (uint8_t *)fb_alloc(ring_bytes);
+            if (ring == NULL) { fb_alloc_free_till_mark(); return IMLIB_ERR_NOMEM; }
         }
+
         uint8_t *rows[3] = { &ring[0], &ring[rw], &ring[2U * rw] };
         for (uint32_t k = 0U; k < 3U; ++k) {
             memcpy(rows[k], &img->data[(r.y + k) * stride + r.x], rw);
@@ -79,7 +99,16 @@ MEM_SECTION_ITCM int imlib_median_3x3(
             const uint8_t *r2 = rows[i2];
             uint8_t *dst      = &img->data[(r.y + ry) * stride + r.x];
 
-            for (uint32_t rx = 1U; rx < (rw - 1U); ++rx) {
+            uint32_t rx = 1U;
+            for (; (rx + 4U) <= (rw - 1U); rx += 4U) {
+                uint32_t med = median9_4x_u8(
+                    load_u32_unaligned(&r0[rx - 1U]), load_u32_unaligned(&r0[rx]), load_u32_unaligned(&r0[rx + 1U]),
+                    load_u32_unaligned(&r1[rx - 1U]), load_u32_unaligned(&r1[rx]), load_u32_unaligned(&r1[rx + 1U]),
+                    load_u32_unaligned(&r2[rx - 1U]), load_u32_unaligned(&r2[rx]), load_u32_unaligned(&r2[rx + 1U])
+                );
+                store_u32_unaligned(&dst[rx], med);
+            }
+            for (; rx < (rw - 1U); ++rx) {
                 dst[rx] = median9_u8(
                     r0[rx - 1U], r0[rx], r0[rx + 1U],
                     r1[rx - 1U], r1[rx], r1[rx + 1U],
@@ -94,14 +123,20 @@ MEM_SECTION_ITCM int imlib_median_3x3(
             i0 = i1; i1 = i2; i2 = old0;
         }
     } else {
-        /* RGB565 channel-wise 3x3 median via 3-row sliding buffer */
-        uint16_t *ring = (uint16_t *)fb_alloc(3U * (size_t)rw * sizeof(uint16_t));
-        if (ring == NULL) {
-            fb_alloc_free_till_mark();
-            return IMLIB_ERR_NOMEM;
+        /* RGB565 channel-wise 3x3 median via 0-wait DTCM 3-row ring */
+        const size_t ring_bytes = 3U * (size_t)rw * sizeof(uint16_t);
+        uint16_t *ring;
+        if (ring_bytes <= IMLIB_DTCM_SCRATCH_BYTES) {
+            ring = (uint16_t *)(void *)g_imlib_dtcm_scratch;
+        } else {
+            if (fb_alloc_mark() != 0) { return IMLIB_ERR_NOMEM; }
+            used_fb = 1;
+            ring = (uint16_t *)fb_alloc(ring_bytes);
+            if (ring == NULL) { fb_alloc_free_till_mark(); return IMLIB_ERR_NOMEM; }
         }
-        uint16_t *px_base = (uint16_t *)img->data;
-        uint16_t *rows[3] = { &ring[0], &ring[rw], &ring[2U * rw] };
+
+        uint16_t *px_base  = (uint16_t *)img->data;
+        uint16_t *rows[3]  = { &ring[0], &ring[rw], &ring[2U * rw] };
         for (uint32_t k = 0U; k < 3U; ++k) {
             memcpy(rows[k], &px_base[(r.y + k) * stride + r.x], rw * sizeof(uint16_t));
         }
@@ -144,15 +179,11 @@ MEM_SECTION_ITCM int imlib_median_3x3(
         }
     }
 
-    fb_alloc_free_till_mark();
+    if (used_fb) {
+        fb_alloc_free_till_mark();
+    }
     return IMLIB_OK;
 }
-
-/* DTCM lookup tables for fast single-pass linear regression */
-MEM_SECTION_DTCM_HOT static uint8_t s_reg_r_lut[32];
-MEM_SECTION_DTCM_HOT static uint8_t s_reg_g_lut[64];
-MEM_SECTION_DTCM_HOT static uint8_t s_reg_b_lut[32];
-MEM_SECTION_DTCM_HOT static uint8_t s_reg_gray_lut[256];
 
 static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
     if (v < lo) { return lo; }
@@ -183,92 +214,104 @@ MEM_SECTION_ITCM int imlib_get_regression(
         return IMLIB_ERR_INVALID;
     }
 
-    /* Build compact 0/1 match LUT in DTCM */
-    if (img->pixfmt == PIXFORMAT_GRAYSCALE) {
-        memset(s_reg_gray_lut, 0, sizeof(s_reg_gray_lut));
-        for (size_t t = 0U; t < num_thresholds; ++t) {
-            for (uint32_t v = thresholds[t].min0; v <= thresholds[t].max0; ++v) {
-                s_reg_gray_lut[v] = 1U;
-            }
-        }
-    } else {
-        memset(s_reg_r_lut, 0, sizeof(s_reg_r_lut));
-        memset(s_reg_g_lut, 0, sizeof(s_reg_g_lut));
-        memset(s_reg_b_lut, 0, sizeof(s_reg_b_lut));
-        size_t n = (num_thresholds > 8U) ? 8U : num_thresholds;
-        for (size_t t = 0U; t < n; ++t) {
-            uint8_t bit = (uint8_t)(1U << t);
-            for (uint32_t r5 = 0U; r5 < 32U; ++r5) {
-                uint8_t r8 = (uint8_t)((r5 << 3) | (r5 >> 2));
-                if (r8 >= thresholds[t].min0 && r8 <= thresholds[t].max0) { s_reg_r_lut[r5] |= bit; }
-            }
-            for (uint32_t g6 = 0U; g6 < 64U; ++g6) {
-                uint8_t g8 = (uint8_t)((g6 << 2) | (g6 >> 4));
-                if (g8 >= thresholds[t].min1 && g8 <= thresholds[t].max1) { s_reg_g_lut[g6] |= bit; }
-            }
-            for (uint32_t b5 = 0U; b5 < 32U; ++b5) {
-                uint8_t b8 = (uint8_t)((b5 << 3) | (b5 >> 2));
-                if (b8 >= thresholds[t].min2 && b8 <= thresholds[t].max2) { s_reg_b_lut[b5] |= bit; }
-            }
-        }
-    }
-
     const uint32_t stride = img->w;
     const uint32_t x_end  = (uint32_t)r.x + (uint32_t)r.w;
     const uint32_t y_end  = (uint32_t)r.y + (uint32_t)r.h;
 
     uint32_t count  = 0U;
-    float    sum_x  = 0.0f;
-    float    sum_y  = 0.0f;
-    float    sum_xx = 0.0f;
-    float    sum_yy = 0.0f;
-    float    sum_xy = 0.0f;
+    uint64_t sum_x  = 0ULL;
+    uint64_t sum_y  = 0ULL;
+    uint64_t sum_xx = 0ULL;
+    uint64_t sum_yy = 0ULL;
+    uint64_t sum_xy = 0ULL;
 
     if (img->pixfmt == PIXFORMAT_GRAYSCALE) {
+        const uint8_t *lut = imlib_prepare_gray_lut8(thresholds, num_thresholds);
         for (uint32_t y = r.y; y < y_end; ++y) {
             const uint8_t *row = &img->data[y * stride];
-            float fy = (float)y;
-            for (uint32_t x = r.x; x < x_end; ++x) {
-                if (s_reg_gray_lut[row[x]] != 0U) {
-                    float fx = (float)x;
-                    count++;
-                    sum_x  += fx;
-                    sum_y  += fy;
-                    sum_xx += fx * fx;
-                    sum_yy += fy * fy;
-                    sum_xy += fx * fy;
+            uint32_t row_cnt = 0U;
+            uint32_t row_sx  = 0U;
+            uint32_t row_sxx = 0U;
+            uint32_t x = r.x;
+
+            for (; (x + 4U) <= x_end; x += 4U) {
+                uint32_t q  = load_u32_unaligned(&row[x]);
+                uint8_t  c0 = lut[q & 0xFFU];
+                uint8_t  c1 = lut[(q >> 8) & 0xFFU];
+                uint8_t  c2 = lut[(q >> 16) & 0xFFU];
+                uint8_t  c3 = lut[q >> 24];
+                if ((c0 | c1 | c2 | c3) == 0U) {
+                    continue;
                 }
+                if (c0) { uint32_t xi = x + 0U; row_cnt++; row_sx += xi; row_sxx += xi * xi; }
+                if (c1) { uint32_t xi = x + 1U; row_cnt++; row_sx += xi; row_sxx += xi * xi; }
+                if (c2) { uint32_t xi = x + 2U; row_cnt++; row_sx += xi; row_sxx += xi * xi; }
+                if (c3) { uint32_t xi = x + 3U; row_cnt++; row_sx += xi; row_sxx += xi * xi; }
+            }
+            for (; x < x_end; ++x) {
+                if (lut[row[x]] != 0U) {
+                    row_cnt++; row_sx += x; row_sxx += x * x;
+                }
+            }
+            if (row_cnt != 0U) {
+                count  += row_cnt;
+                sum_x  += (uint64_t)row_sx;
+                sum_xx += (uint64_t)row_sxx;
+                sum_y  += (uint64_t)row_cnt * (uint64_t)y;
+                sum_yy += (uint64_t)row_cnt * (uint64_t)y * (uint64_t)y;
+                sum_xy += (uint64_t)row_sx  * (uint64_t)y;
             }
         }
     } else {
+        const uint8_t *lut = imlib_prepare_rgb565_lut8(thresholds, num_thresholds);
         for (uint32_t y = r.y; y < y_end; ++y) {
             const uint16_t *row = &((const uint16_t *)img->data)[y * stride];
-            float fy = (float)y;
-            for (uint32_t x = r.x; x < x_end; ++x) {
-                uint16_t px = row[x];
-                if ((s_reg_r_lut[px >> 11] & s_reg_g_lut[(px >> 5) & 0x3FU] & s_reg_b_lut[px & 0x1FU]) != 0U) {
-                    float fx = (float)x;
-                    count++;
-                    sum_x  += fx;
-                    sum_y  += fy;
-                    sum_xx += fx * fx;
-                    sum_yy += fy * fy;
-                    sum_xy += fx * fy;
+            uint32_t row_cnt = 0U;
+            uint32_t row_sx  = 0U;
+            uint32_t row_sxx = 0U;
+            uint32_t x = r.x;
+
+            for (; (x + 4U) <= x_end; x += 4U) {
+                uint32_t p01 = load_u32_unaligned(&row[x]);
+                uint32_t p23 = load_u32_unaligned(&row[x + 2U]);
+                uint8_t  c0  = lut[p01 & 0xFFFFU];
+                uint8_t  c1  = lut[p01 >> 16];
+                uint8_t  c2  = lut[p23 & 0xFFFFU];
+                uint8_t  c3  = lut[p23 >> 16];
+                if ((c0 | c1 | c2 | c3) == 0U) {
+                    continue;
                 }
+                if (c0) { uint32_t xi = x + 0U; row_cnt++; row_sx += xi; row_sxx += xi * xi; }
+                if (c1) { uint32_t xi = x + 1U; row_cnt++; row_sx += xi; row_sxx += xi * xi; }
+                if (c2) { uint32_t xi = x + 2U; row_cnt++; row_sx += xi; row_sxx += xi * xi; }
+                if (c3) { uint32_t xi = x + 3U; row_cnt++; row_sx += xi; row_sxx += xi * xi; }
+            }
+            for (; x < x_end; ++x) {
+                if (lut[row[x]] != 0U) {
+                    row_cnt++; row_sx += x; row_sxx += x * x;
+                }
+            }
+            if (row_cnt != 0U) {
+                count  += row_cnt;
+                sum_x  += (uint64_t)row_sx;
+                sum_xx += (uint64_t)row_sxx;
+                sum_y  += (uint64_t)row_cnt * (uint64_t)y;
+                sum_yy += (uint64_t)row_cnt * (uint64_t)y * (uint64_t)y;
+                sum_xy += (uint64_t)row_sx  * (uint64_t)y;
             }
         }
     }
 
     if (count < 2U) {
-        return IMLIB_OK; /* pixels=0 indicates no line found */
+        return IMLIB_OK;
     }
 
     float inv_n = 1.0f / (float)count;
-    float mx    = sum_x * inv_n;
-    float my    = sum_y * inv_n;
-    float var_x = (sum_xx * inv_n) - (mx * mx);
-    float var_y = (sum_yy * inv_n) - (my * my);
-    float cov   = (sum_xy * inv_n) - (mx * my);
+    float mx    = (float)sum_x * inv_n;
+    float my    = (float)sum_y * inv_n;
+    float var_x = ((float)sum_xx * inv_n) - (mx * mx);
+    float var_y = ((float)sum_yy * inv_n) - (my * my);
+    float cov   = ((float)sum_xy * inv_n) - (mx * my);
 
     int32_t x1 = 0, y1 = 0, x2 = 0, y2 = 0;
     const int32_t x_lo = (int32_t)r.x;
@@ -290,7 +333,6 @@ MEM_SECTION_ITCM int imlib_get_regression(
         x2 = clamp_i32((int32_t)(mx + inv_slope * ((float)y2 - my)), x_lo, x_hi);
     }
 
-    /* Compute OpenMV-style theta [0..179], rho, and R^2 linearity magnitude [0..100] */
     float dx = (float)(x2 - x1);
     float dy = (float)(y2 - y1);
     float angle_deg = atan2f(dy, dx) * (180.0f / 3.14159265f);

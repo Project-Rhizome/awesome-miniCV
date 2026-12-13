@@ -1,4 +1,5 @@
 #include "imlib.h"
+#include "imlib_dtcm.h"
 #include "arm_dsp.h"
 #include "fb_alloc.h"
 #include "mem_layout.h"
@@ -53,15 +54,9 @@ MEM_SECTION_ITCM int imlib_get_statistics(
         return IMLIB_ERR_INVALID;
     }
 
-    if (fb_alloc_mark() != 0) {
-        return IMLIB_ERR_NOMEM;
-    }
-
-    uint32_t *hist = (uint32_t *)fb_alloc0(256U * sizeof(uint32_t));
-    if (hist == NULL) {
-        fb_alloc_free_till_mark();
-        return IMLIB_ERR_NOMEM;
-    }
+    /* Place 1 KB histogram directly in zero-wait-state DTCM (0 B fb_alloc, 0 D-Cache eviction!) */
+    uint32_t *hist = (uint32_t *)(void *)g_imlib_dtcm_scratch;
+    memset(hist, 0, 256U * sizeof(uint32_t));
 
     const uint32_t stride = img->w;
     const uint32_t x_end  = (uint32_t)r.x + (uint32_t)r.w;
@@ -72,12 +67,17 @@ MEM_SECTION_ITCM int imlib_get_statistics(
         for (uint32_t y = r.y; y < y_end; ++y) {
             const uint8_t *row = &img->data[y * stride];
             uint32_t x = r.x;
-            for (; (x + 4U) <= x_end; x += 4U) {
-                uint32_t quad = load_u32_unaligned(&row[x]);
-                hist[quad & 0xFFU]++;
-                hist[(quad >> 8) & 0xFFU]++;
-                hist[(quad >> 16) & 0xFFU]++;
-                hist[quad >> 24]++;
+            for (; (x + 8U) <= x_end; x += 8U) {
+                uint32_t q0 = load_u32_unaligned(&row[x]);
+                uint32_t q1 = load_u32_unaligned(&row[x + 4U]);
+                hist[q0 & 0xFFU]++;
+                hist[(q0 >> 8) & 0xFFU]++;
+                hist[(q0 >> 16) & 0xFFU]++;
+                hist[q0 >> 24]++;
+                hist[q1 & 0xFFU]++;
+                hist[(q1 >> 8) & 0xFFU]++;
+                hist[(q1 >> 16) & 0xFFU]++;
+                hist[q1 >> 24]++;
             }
             for (; x < x_end; ++x) {
                 hist[row[x]]++;
@@ -87,12 +87,15 @@ MEM_SECTION_ITCM int imlib_get_statistics(
         for (uint32_t y = r.y; y < y_end; ++y) {
             const uint16_t *row = &((const uint16_t *)img->data)[y * stride];
             uint32_t x = r.x;
-            for (; (x + 2U) <= x_end; x += 2U) {
-                uint32_t pair = load_u32_unaligned(&row[x]);
-                hist[imlib_rgb565_to_luma((uint16_t)(pair & 0xFFFFU))]++;
-                hist[imlib_rgb565_to_luma((uint16_t)(pair >> 16))]++;
+            for (; (x + 4U) <= x_end; x += 4U) {
+                uint32_t p01 = load_u32_unaligned(&row[x]);
+                uint32_t p23 = load_u32_unaligned(&row[x + 2U]);
+                hist[imlib_rgb565_to_luma((uint16_t)(p01 & 0xFFFFU))]++;
+                hist[imlib_rgb565_to_luma((uint16_t)(p01 >> 16))]++;
+                hist[imlib_rgb565_to_luma((uint16_t)(p23 & 0xFFFFU))]++;
+                hist[imlib_rgb565_to_luma((uint16_t)(p23 >> 16))]++;
             }
-            if (x < x_end) {
+            for (; x < x_end; ++x) {
                 hist[imlib_rgb565_to_luma(row[x])]++;
             }
         }
@@ -150,8 +153,6 @@ MEM_SECTION_ITCM int imlib_get_statistics(
             best_thr = (uint8_t)(t + 1U);
         }
     }
-
-    fb_alloc_free_till_mark();
 
     out_stats->pixels         = total;
     out_stats->min_val        = min_v;

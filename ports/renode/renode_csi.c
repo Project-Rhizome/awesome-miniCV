@@ -4,6 +4,7 @@
 
 #include "omv_csi.h"
 #include "board.h"
+#include "dwt_perf.h"
 #include "fb_alloc.h"
 #include "framebuffer.h"
 #include "mem_layout.h"
@@ -305,4 +306,117 @@ uint32_t csi_get_vsync_count(void) {
 
 uint32_t csi_get_buffer_count(void) {
     return s_buf_count;
+}
+
+int csi_reg_read16(uint16_t reg, uint16_t *out_val) {
+    (void)reg;
+    if (out_val != NULL) { *out_val = 0U; }
+    return CSI_OK;
+}
+
+int csi_reg_write(uint16_t reg, uint16_t val, uint8_t bits) {
+    (void)reg; (void)val; (void)bits;
+    return CSI_OK;
+}
+
+int csi_apply_config(void) {
+    return CSI_OK;
+}
+
+/* Mode B: Zero-Framebuffer Virtual Line-Streaming (supports up to HD 1280x720!) */
+int csi_stream_find_blobs(
+    pixformat_t              pixfmt,
+    framesize_t              framesize,
+    const imlib_threshold_t *thresholds,
+    size_t                   num_thresholds,
+    imlib_color_space_t      color_space,
+    imlib_morph_op_t         morph_op,
+    uint32_t                 min_pixels,
+    uint32_t                 min_area,
+    imlib_blob_t            *out_blobs,
+    size_t                   max_blobs,
+    size_t                  *out_count,
+    csi_stream_stats_t      *out_stats,
+    uint32_t                 timeout_ms
+) {
+    (void)timeout_ms;
+    if (out_count != NULL) { *out_count = 0U; }
+    if (out_stats != NULL) { memset(out_stats, 0, sizeof(*out_stats)); }
+    if (!s_initialized) { return CSI_ERR_NOT_READY; }
+
+    uint32_t w = 0U, h = 0U;
+    if (csi_framesize_dims(framesize, &w, &h) != CSI_OK) {
+        return CSI_ERR_INVALID;
+    }
+    uint32_t bpp = image_bpp(pixfmt);
+    if (bpp == 0U) {
+        return CSI_ERR_UNSUPPORTED;
+    }
+
+    const uint32_t strip_lines = ((h % 8U) == 0U) ? 8U : 4U;
+    const uint32_t row_bytes   = w * bpp;
+
+    if (fb_alloc_mark() != 0) {
+        return CSI_ERR_NOMEM;
+    }
+    uint8_t *row_buf = (uint8_t *)fb_alloc(row_bytes);
+    if (row_buf == NULL) {
+        fb_alloc_free_till_mark();
+        return CSI_ERR_NOMEM;
+    }
+
+    imlib_stream_ctx_t sctx;
+    int rc = imlib_stream_begin(&sctx, w, h, pixfmt, thresholds, num_thresholds,
+                                color_space, morph_op, min_pixels, min_area);
+    if (rc != IMLIB_OK) {
+        fb_alloc_free_till_mark();
+        return (rc == IMLIB_ERR_NOMEM) ? CSI_ERR_NOMEM : CSI_ERR_INVALID;
+    }
+
+    dwt_init();
+    uint32_t cyc_start = dwt_cycles();
+
+    for (uint32_t y = 0U; y < h; ++y) {
+        if (pixfmt == PIXFORMAT_RGB565) {
+            uint16_t *dst = (uint16_t *)(void *)row_buf;
+            if (w == RENODE_QVGA_W && h == RENODE_QVGA_H) {
+                memcpy(dst, qvga_flash_row(y), row_bytes);
+            } else {
+                const uint16_t *src = qvga_flash_row((y * RENODE_QVGA_H) / h);
+                for (uint32_t x = 0U; x < w; ++x) {
+                    dst[x] = src[(x * RENODE_QVGA_W) / w];
+                }
+            }
+        } else {
+            if (w == RENODE_VGA_W && h == RENODE_VGA_H) {
+                memcpy(row_buf, vga_flash_row(y), row_bytes);
+            } else {
+                const uint16_t *src = qvga_flash_row((y * RENODE_QVGA_H) / h);
+                for (uint32_t x = 0U; x < w; ++x) {
+                    row_buf[x] = rgb565_to_gray(src[(x * RENODE_QVGA_W) / w]);
+                }
+            }
+        }
+        imlib_stream_feed_row(&sctx, row_buf, y);
+    }
+
+    uint32_t cyc_last_row = dwt_cycles();
+    imlib_blob_stats_t bstats;
+    rc = imlib_stream_finish(&sctx, out_blobs, max_blobs, out_count, &bstats);
+    uint32_t cyc_end = dwt_cycles();
+
+    fb_alloc_free_till_mark();
+    s_last_seq++;
+
+    if (out_stats != NULL) {
+        out_stats->w               = w;
+        out_stats->h               = h;
+        out_stats->strip_lines     = strip_lines;
+        out_stats->strip_ram_bytes = row_bytes * strip_lines * 2U;
+        out_stats->total_us        = dwt_cycles_to_us(cyc_end - cyc_start, board_sysclk_hz());
+        out_stats->post_frame_us   = dwt_cycles_to_us(cyc_end - cyc_last_row, board_sysclk_hz());
+        out_stats->overruns        = 0U;
+    }
+
+    return (rc == IMLIB_OK) ? CSI_OK : CSI_ERR_INVALID;
 }

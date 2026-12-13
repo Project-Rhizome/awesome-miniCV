@@ -1,8 +1,11 @@
 #include "minorcv_proto.h"
+#include "board.h"
 #include "py_image.h"
 
 #include "py/obj.h"
 #include "py/runtime.h"
+
+#define PY_PROTO_CMD_IMAGE_FRAME    (0x20U)
 
 /* ============================================================================
  * Built-in `proto` Python Module
@@ -179,16 +182,97 @@ static mp_obj_t py_proto_send_line(size_t n_args, const mp_obj_t *pos_args, mp_m
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(py_proto_send_line_obj, 1, py_proto_send_line);
 
+/* Running CRC-16/CCITT-FALSE accumulator for streaming raw image frames */
+static uint16_t crc16_update(uint16_t crc, const uint8_t *data, size_t len) {
+    for (size_t i = 0U; i < len; ++i) {
+        crc ^= (uint16_t)data[i] << 8;
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 0x8000U) ? (uint16_t)((crc << 1) ^ 0x1021U) : (uint16_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+/* proto.send_image(img, scale=1) -> int (bytes sent)
+ * Streams raw AXI SRAM pixel bytes with 0xAA 0x55 0x20 header + CRC16-CCITT.
+ * Header (13 B): [AA, 55, 20, w_lo, w_hi, h_lo, h_hi, pixfmt, 0, len0..len3] */
+static mp_obj_t py_proto_send_image(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
+    enum { ARG_img, ARG_scale };
+    static const mp_arg_t allowed_args[] = {
+        { MP_QSTR_img,   MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = mp_const_none } },
+        { MP_QSTR_scale, MP_ARG_INT,                   { .u_int = 1 } },
+    };
+    mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
+    mp_arg_parse_all(n_args, pos_args, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args);
+
+    const image_t *img = py_image_get_c(args[ARG_img].u_obj);
+    if (img == NULL || img->data == NULL) {
+        mp_raise_TypeError(MP_ERROR_TEXT("expected Image object"));
+    }
+
+    uint32_t scale = (args[ARG_scale].u_int >= 2) ? (uint32_t)args[ARG_scale].u_int : 1U;
+    uint32_t out_w = img->w / scale;
+    uint32_t out_h = img->h / scale;
+    uint32_t bpp   = (img->pixfmt == PIXFORMAT_RGB565) ? 2U : 1U;
+    uint32_t payload_bytes = out_w * out_h * bpp;
+
+    uint8_t hdr[13] = {
+        0xAAU, 0x55U, PY_PROTO_CMD_IMAGE_FRAME,
+        (uint8_t)(out_w & 0xFFU), (uint8_t)(out_w >> 8),
+        (uint8_t)(out_h & 0xFFU), (uint8_t)(out_h >> 8),
+        (uint8_t)img->pixfmt, 0U,
+        (uint8_t)(payload_bytes & 0xFFU),
+        (uint8_t)((payload_bytes >> 8) & 0xFFU),
+        (uint8_t)((payload_bytes >> 16) & 0xFFU),
+        (uint8_t)((payload_bytes >> 24) & 0xFFU),
+    };
+
+    uint16_t crc = crc16_update(0xFFFFU, hdr, sizeof(hdr));
+    board_uart_write_raw(hdr, sizeof(hdr));
+
+    if (scale == 1U) {
+        crc = crc16_update(crc, img->data, payload_bytes);
+        board_uart_write_raw(img->data, payload_bytes);
+    } else {
+        uint8_t row_buf[640U];
+        for (uint32_t y = 0U; y < out_h; ++y) {
+            uint32_t sy = y * scale;
+            if (img->pixfmt == PIXFORMAT_RGB565) {
+                const uint16_t *src = &((const uint16_t *)img->data)[sy * img->w];
+                uint16_t *dst = (uint16_t *)(void *)row_buf;
+                for (uint32_t x = 0U; x < out_w; ++x) {
+                    dst[x] = src[x * scale];
+                }
+            } else {
+                const uint8_t *src = &img->data[sy * img->w];
+                for (uint32_t x = 0U; x < out_w; ++x) {
+                    row_buf[x] = src[x * scale];
+                }
+            }
+            uint32_t row_bytes = out_w * bpp;
+            crc = crc16_update(crc, row_buf, row_bytes);
+            board_uart_write_raw(row_buf, row_bytes);
+        }
+    }
+
+    uint8_t tail[2] = { (uint8_t)(crc & 0xFFU), (uint8_t)(crc >> 8) };
+    board_uart_write_raw(tail, 2U);
+    return mp_obj_new_int_from_uint(sizeof(hdr) + payload_bytes + 2U);
+}
+static MP_DEFINE_CONST_FUN_OBJ_KW(py_proto_send_image_obj, 1, py_proto_send_image);
+
 static const mp_rom_map_elem_t proto_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__),        MP_ROM_QSTR(MP_QSTR_proto) },
     { MP_ROM_QSTR(MP_QSTR_pack_blobs),      MP_ROM_PTR(&py_proto_pack_blobs_obj) },
     { MP_ROM_QSTR(MP_QSTR_send_blobs),      MP_ROM_PTR(&py_proto_send_blobs_obj) },
     { MP_ROM_QSTR(MP_QSTR_pack_line),       MP_ROM_PTR(&py_proto_pack_line_obj) },
     { MP_ROM_QSTR(MP_QSTR_send_line),       MP_ROM_PTR(&py_proto_send_line_obj) },
+    { MP_ROM_QSTR(MP_QSTR_send_image),      MP_ROM_PTR(&py_proto_send_image_obj) },
     { MP_ROM_QSTR(MP_QSTR_crc16),           MP_ROM_PTR(&py_proto_crc16_obj) },
     { MP_ROM_QSTR(MP_QSTR_CMD_HEARTBEAT),   MP_ROM_INT(PROTO_CMD_HEARTBEAT) },
     { MP_ROM_QSTR(MP_QSTR_CMD_BLOB_REPORT), MP_ROM_INT(PROTO_CMD_BLOB_REPORT) },
     { MP_ROM_QSTR(MP_QSTR_CMD_LINE_REPORT), MP_ROM_INT(PROTO_CMD_LINE_REPORT) },
+    { MP_ROM_QSTR(MP_QSTR_CMD_IMAGE_FRAME), MP_ROM_INT(PY_PROTO_CMD_IMAGE_FRAME) },
 };
 static MP_DEFINE_CONST_DICT(proto_module_globals, proto_module_globals_table);
 

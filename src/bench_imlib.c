@@ -7,6 +7,32 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+
+#if defined(TARGET_STM32H7_HW)
+static void bench_paint_qvga_rgb565(image_t *img) {
+    uint16_t *px = (uint16_t *)img->data;
+    for (uint32_t i = 0U; i < 320U * 240U; ++i) {
+        px[i] = 0x0842U;
+    }
+    for (uint32_t y = 48U; y < 96U; ++y) {
+        for (uint32_t x = 40U; x < 104U; ++x) { px[y * 320U + x] = 0xF800U; }
+    }
+    for (uint32_t y = 128U; y < 192U; ++y) {
+        for (uint32_t x = 200U; x < 280U; ++x) { px[y * 320U + x] = 0x07E0U; }
+    }
+}
+
+static void bench_paint_vga_gray(image_t *img) {
+    memset(img->data, 8, 640U * 480U);
+    for (uint32_t y = 96U; y < 192U; ++y) {
+        memset(&img->data[y * 640U + 80U], 76, 128U);
+    }
+    for (uint32_t y = 256U; y < 384U; ++y) {
+        memset(&img->data[y * 640U + 400U], 149, 160U);
+    }
+}
+#endif
 
 /* ============================================================================
  * Production-Resolution Quantitative Vision Benchmark (DWT CYCCNT @ 480 MHz)
@@ -41,6 +67,24 @@ void run_imlib_benchmarks(void) {
     printf("\n=== Quantitative DWT CYCCNT Benchmark (QVGA 320x240 & VGA 640x480) ===\n");
     printf("  DWT CYCCNT clock : %lu MHz\n", (unsigned long)(sysclk / 1000000UL));
 
+    image_t qvga_rgb;
+#if defined(TARGET_STM32H7_HW)
+    /* On real silicon, benchmark directly in AXI SRAM with identical 2-blob scene
+     * used for Official OpenMV v4.8.1 comparison (independent of lighting/sensor). */
+    framebuffer_t hw_fb;
+    if (framebuffer_init(&hw_fb, 2U, 320U * 240U * 2U) != 0) {
+        printf("  [WARN] AXI QVGA framebuffer_init failed\n");
+        return;
+    }
+    vbuffer_t *vb_q = framebuffer_get_free(&hw_fb);
+    if (vb_q == NULL) {
+        framebuffer_deinit(&hw_fb);
+        return;
+    }
+    vb_q->w = 320U; vb_q->h = 240U; vb_q->pixfmt = PIXFORMAT_RGB565; vb_q->size = 320U * 240U * 2U;
+    framebuffer_vbuf_to_image(vb_q, &qvga_rgb);
+    bench_paint_qvga_rgb565(&qvga_rgb);
+#else
     if (csi_init() != CSI_OK ||
         csi_set_pixformat(PIXFORMAT_RGB565) != CSI_OK ||
         csi_set_framesize(FRAMESIZE_QVGA) != CSI_OK) {
@@ -48,11 +92,11 @@ void run_imlib_benchmarks(void) {
         return;
     }
 
-    image_t qvga_rgb;
     if (csi_snapshot(&qvga_rgb, 500U) != CSI_OK) {
         csi_deinit();
         return;
     }
+#endif
 
     const imlib_threshold_t rgb_th[2] = {
         IMLIB_THRESH_RGB(200U, 255U, 0U, 50U, 0U, 50U),
@@ -131,10 +175,21 @@ void run_imlib_benchmarks(void) {
     /* ------------------------------------------------------------------------
      * PART B: VGA 640x480 Grayscale (307,200 B / 300 KB per frame!)
      * ------------------------------------------------------------------------ */
+#if defined(TARGET_STM32H7_HW)
+    framebuffer_deinit(&hw_fb);
+    if (framebuffer_init(&hw_fb, 1U, 640U * 480U) == 0) {
+        vbuffer_t *vb_v = framebuffer_get_free(&hw_fb);
+        if (vb_v != NULL) {
+            image_t vga_gray;
+            vb_v->w = 640U; vb_v->h = 480U; vb_v->pixfmt = PIXFORMAT_GRAYSCALE; vb_v->size = 640U * 480U;
+            framebuffer_vbuf_to_image(vb_v, &vga_gray);
+            bench_paint_vga_gray(&vga_gray);
+#else
     if (csi_set_pixformat(PIXFORMAT_GRAYSCALE) == CSI_OK &&
         csi_set_framesize(FRAMESIZE_VGA) == CSI_OK) {
         image_t vga_gray;
         if (csi_snapshot(&vga_gray, 500U) == CSI_OK) {
+#endif
             t0 = dwt_cycles();
             (void)imlib_find_blobs(&vga_gray, gray_th, 1U, 16U, 16U, blobs, 16U, &count, &bstats);
             dt = dwt_cycles() - t0;
@@ -166,11 +221,21 @@ void run_imlib_benchmarks(void) {
 
             fb_alloc_reset_peak();
             t0 = dwt_cycles();
+            (void)imlib_median_3x3(&vga_gray, NULL);
+            dt = dwt_cycles() - t0;
+            print_bench_row("median_3x3 GRAY 640x480", dt, fb_alloc_get_peak_used(), fb_alloc_get_used(), sysclk);
+
+            fb_alloc_reset_peak();
+            t0 = dwt_cycles();
             (void)imlib_sobel_edges(&vga_gray, 80U, NULL);
             dt = dwt_cycles() - t0;
             print_bench_row("sobel_3x3 GRAY 640x480", dt, fb_alloc_get_peak_used(), fb_alloc_get_used(), sysclk);
         }
     }
 
+#if defined(TARGET_STM32H7_HW)
+    framebuffer_deinit(&hw_fb);
+#else
     csi_deinit();
+#endif
 }
