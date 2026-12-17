@@ -18,8 +18,34 @@ import zlib
 
 try:
     import serial
+    import serial.tools.list_ports as list_ports
 except ImportError:  # Allows --self-test without pyserial installed
     serial = None
+    list_ports = None
+
+
+def auto_detect_port(preferred: str = "auto") -> str:
+    if preferred and preferred.lower() != "auto":
+        return preferred
+    if list_ports is None:
+        return "COM6"
+    ports = list(list_ports.comports())
+    # Priority 1: Native single-cable minorCV USB CDC (VID:PID 1209:5301)
+    for p in ports:
+        hwid = (p.hwid or "").upper()
+        if "1209" in hwid and "5301" in hwid:
+            return p.device
+    # Priority 2: CH343P USB-TTL adapter (VID:PID 1A86:55D3)
+    for p in ports:
+        hwid = (p.hwid or "").upper()
+        if "1A86" in hwid and "55D3" in hwid:
+            return p.device
+    if ports:
+        return ports[0].device
+    raise RuntimeError(
+        "No minorCV serial port detected (neither USB CDC 1209:5301 nor CH343). "
+        "Please replug the Micro-USB cable and retry."
+    )
 
 
 def crc16_ccitt(data: bytes, init: int = 0xFFFF) -> int:
@@ -48,26 +74,33 @@ def write_png_rgb24(path: str, w: int, h: int, rgb24: bytes) -> None:
         f.write(png)
 
 
-def decode_frame_to_rgb24(w: int, h: int, pixfmt: int, raw: bytes, swap_bytes: bool = False) -> bytes:
-    """Bit-exact RGB565 LE decoder matching ports/stm32h7/lcd_st7735.c."""
-    out = bytearray(w * h * 3)
-    if pixfmt == 3:  # PIXFORMAT_RGB565
-        for i in range(w * h):
-            lo = raw[2 * i]
-            hi = raw[2 * i + 1]
-            px = ((lo << 8) | hi) if swap_bytes else ((hi << 8) | lo)
+_RGB565_LE_LUT: list[bytes] | None = None
+
+
+def _get_rgb565_lut() -> list[bytes]:
+    global _RGB565_LE_LUT
+    if _RGB565_LE_LUT is None:
+        lut = [b""] * 65536
+        for px in range(65536):
             r5 = (px >> 11) & 0x1F
             g6 = (px >> 5) & 0x3F
             b5 = px & 0x1F
-            out[3 * i + 0] = (r5 << 3) | (r5 >> 2)
-            out[3 * i + 1] = (g6 << 2) | (g6 >> 4)
-            out[3 * i + 2] = (b5 << 3) | (b5 >> 2)
-    else:  # PIXFORMAT_GRAYSCALE
-        for i in range(w * h):
-            g = raw[i]
-            out[3 * i + 0] = g
-            out[3 * i + 1] = g
-            out[3 * i + 2] = g
+            lut[px] = bytes(((r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2)))
+        _RGB565_LE_LUT = lut
+    return _RGB565_LE_LUT
+
+
+def decode_frame_to_rgb24(w: int, h: int, pixfmt: int, raw: bytes, swap_bytes: bool = False) -> bytes:
+    """Bit-exact RGB565 LE decoder matching ports/stm32h7/lcd_st7735.c."""
+    if pixfmt == 3:  # PIXFORMAT_RGB565
+        lut = _get_rgb565_lut()
+        fmt = f">{w * h}H" if swap_bytes else f"<{w * h}H"
+        return b"".join(map(lut.__getitem__, struct.unpack_from(fmt, raw)))
+    # PIXFORMAT_GRAYSCALE
+    out = bytearray(w * h * 3)
+    out[0::3] = raw[: w * h]
+    out[1::3] = raw[: w * h]
+    out[2::3] = raw[: w * h]
     return bytes(out)
 
 
@@ -86,7 +119,8 @@ def print_stats(w: int, h: int, rgb24: bytes) -> None:
 
 
 def wake_repl(ser: serial.Serial) -> None:
-    ser.write(b"\x03\r")
+    # Double Ctrl-C cleanly exits both running scripts and stuck paste mode ('=== ')
+    ser.write(b"\x03\x03\r")
     ser.flush()
     time.sleep(0.25)
     ser.read_all()
@@ -96,12 +130,43 @@ def wake_repl(ser: serial.Serial) -> None:
     ser.read_all()
 
 
-def exec_repl(ser: serial.Serial, cmd: str, wait: float = 0.25) -> str:
+def exec_repl(
+    ser: serial.Serial,
+    cmd: str,
+    wait: float = 0.25,
+    wait_prompt: bool = False,
+    timeout: float = 3.0,
+    end_marker: bytes | None = None,
+) -> str:
     ser.read_all()
     ser.write((cmd + "\r").encode("utf-8"))
     ser.flush()
+    if wait_prompt:
+        buf = bytearray()
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            chunk = _read_serial_chunk(ser)
+            if chunk:
+                buf.extend(chunk)
+                if end_marker is not None:
+                    mpos = buf.find(end_marker)
+                    if mpos >= 0 and buf[mpos + len(end_marker):].rstrip().endswith(b">>>"):
+                        return buf.decode("utf-8", errors="replace")
+                elif buf.rstrip().endswith(b">>>"):
+                    return buf.decode("utf-8", errors="replace")
+        raise TimeoutError(
+            f"REPL command timed out after {timeout:.1f}s (got {len(buf)} B: {bytes(buf[-80:])!r})"
+        )
     time.sleep(wait)
     return ser.read_all().decode("utf-8", errors="replace")
+
+
+def _read_serial_chunk(ser) -> bytes:
+    """Read available serial bytes immediately without short-chunk timeout stalls."""
+    if hasattr(ser, "in_waiting"):
+        avail = ser.in_waiting
+        return ser.read(avail if avail > 0 else 1)
+    return ser.read(4096)
 
 
 def grab_one_frame(ser: serial.Serial, scale: int = 2, skip: int = 0, timeout: float = 5.0, cmd_override: str | None = None):
@@ -117,19 +182,34 @@ def grab_one_frame(ser: serial.Serial, scale: int = 2, skip: int = 0, timeout: f
 
     t0 = time.time()
     buf = bytearray()
+    search_pos = 0
     header_idx = -1
     w = h = pixfmt = payload_len = 0
 
     while time.time() - t0 < timeout:
-        chunk = ser.read(4096)
+        chunk = _read_serial_chunk(ser)
         if chunk:
             buf.extend(chunk)
         if header_idx < 0:
-            idx = buf.find(b"\xaa\x55\x20")
-            if idx >= 0 and len(buf) >= idx + 13:
-                header_idx = idx
+            while True:
+                idx = buf.find(b"\xaa\x55\x20", search_pos)
+                if idx < 0 or len(buf) < idx + 13:
+                    break
                 hdr = bytes(buf[idx : idx + 13])
-                w, h, pixfmt, _, payload_len = struct.unpack("<HHBBI", hdr[3:13])
+                cw, ch, cpixfmt, resv, cplen = struct.unpack("<HHBBI", hdr[3:13])
+                bpp = 2 if cpixfmt == 3 else (1 if cpixfmt == 2 else 0)
+                if resv == 0 and bpp > 0 and 1 <= cw <= 1280 and 1 <= ch <= 960 and cplen == cw * ch * bpp:
+                    header_idx = idx
+                    w, h, pixfmt, payload_len = cw, ch, cpixfmt, cplen
+                    break
+                search_pos = idx + 1
+            if header_idx < 0:
+                if b"=== " in buf and (time.time() - t0) > 0.4:
+                    raise RuntimeError(f"REPL stuck in paste mode: {bytes(buf[:48])!r}")
+                elif b"Traceback" in buf and b">>>" in buf[buf.find(b"Traceback"):]:
+                    raise RuntimeError(
+                        f"Board Python exception: {bytes(buf[buf.find(b'Traceback'):])[:160].decode('utf-8', errors='replace').strip()}"
+                    )
         if header_idx >= 0:
             need = header_idx + 13 + payload_len + 2
             if len(buf) >= need:
@@ -141,7 +221,147 @@ def grab_one_frame(ser: serial.Serial, scale: int = 2, skip: int = 0, timeout: f
                     raise RuntimeError(f"CRC16 mismatch: calc=0x{crc_calc:04X} wire=0x{crc_wire:04X}")
                 return w, h, pixfmt, frame[13:-2], meta
 
-    raise TimeoutError(f"Timed out waiting for image frame (got {len(buf)} bytes, hdr={header_idx})")
+    raise TimeoutError(
+        f"Timed out waiting for image frame (got {len(buf)} bytes, hdr={header_idx}, sample={bytes(buf[:48])!r})"
+    )
+
+
+def grab_one_jpeg(ser: serial.Serial, quality: int = 75, scale: int = 1, timeout: float = 5.0, cmd_override: str | None = None):
+    ser.read_all()
+    cmd = (cmd_override + "\r") if cmd_override is not None else f"proto.send_jpeg(csi.snapshot(), quality={quality}, scale={scale})\r"
+    ser.write(cmd.encode("utf-8"))
+    ser.flush()
+
+    t0 = time.time()
+    buf = bytearray()
+    search_pos = 0
+    header_idx = -1
+    w = h = qual = payload_len = 0
+
+    while time.time() - t0 < timeout:
+        chunk = _read_serial_chunk(ser)
+        if chunk:
+            buf.extend(chunk)
+        if header_idx < 0:
+            while True:
+                idx = buf.find(b"\xaa\x55\x21", search_pos)
+                if idx < 0 or len(buf) < idx + 13:
+                    break
+                hdr = bytes(buf[idx : idx + 13])
+                cw, ch, cqual, resv, cplen = struct.unpack("<HHBBI", hdr[3:13])
+                if resv == 0 and 1 <= cw <= 1280 and 1 <= ch <= 960 and 1 <= cqual <= 100 and 128 <= cplen <= 262144:
+                    header_idx = idx
+                    w, h, qual, payload_len = cw, ch, cqual, cplen
+                    break
+                search_pos = idx + 1
+            if header_idx < 0:
+                if b"=== " in buf and (time.time() - t0) > 0.4:
+                    raise RuntimeError(f"REPL stuck in paste mode: {bytes(buf[:48])!r}")
+                elif b"Traceback" in buf and b">>>" in buf[buf.find(b"Traceback"):]:
+                    raise RuntimeError(
+                        f"Board Python exception: {bytes(buf[buf.find(b'Traceback'):])[:160].decode('utf-8', errors='replace').strip()}"
+                    )
+        if header_idx >= 0:
+            need = header_idx + 13 + payload_len + 2
+            if len(buf) >= need:
+                meta = bytes(buf[:header_idx]).decode("utf-8", errors="replace")
+                frame = bytes(buf[header_idx:need])
+                crc_calc = crc16_ccitt(frame[:-2])
+                crc_wire = struct.unpack("<H", frame[-2:])[0]
+                if crc_calc != crc_wire:
+                    raise RuntimeError(f"JPEG CRC16 mismatch: calc=0x{crc_calc:04X} wire=0x{crc_wire:04X}")
+                return w, h, qual, frame[13:-2], meta
+
+    raise TimeoutError(
+        f"Timed out waiting for JPEG frame (got {len(buf)} bytes, hdr={header_idx}, sample={bytes(buf[:48])!r})"
+    )
+
+
+class FrameStreamReader:
+    """Stateful continuous parser for back-to-back 0xAA55 0x21 (JPEG) & 0x20 (RAW) frames."""
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+
+    def reset(self) -> None:
+        self.buf.clear()
+
+    def read_frame(self, ser, timeout: float = 4.0) -> tuple[str, int, int, int, bytes, str]:
+        t0 = time.time()
+        search_pos = 0
+        header_idx = -1
+        kind = ""
+        w = h = param = payload_len = 0
+
+        while time.time() - t0 < timeout:
+            if header_idx < 0:
+                while True:
+                    idx_jpg = self.buf.find(b"\xaa\x55\x21", search_pos)
+                    idx_raw = self.buf.find(b"\xaa\x55\x20", search_pos)
+                    if idx_jpg < 0 and idx_raw < 0:
+                        break
+                    if idx_jpg >= 0 and (idx_raw < 0 or idx_jpg < idx_raw):
+                        idx, cand_kind = idx_jpg, "jpeg"
+                    else:
+                        idx, cand_kind = idx_raw, "raw"
+                    if len(self.buf) < idx + 13:
+                        break
+                    hdr = bytes(self.buf[idx : idx + 13])
+                    cw, ch, cparam, resv, cplen = struct.unpack("<HHBBI", hdr[3:13])
+                    if resv != 0:
+                        valid = False
+                    elif cand_kind == "jpeg":
+                        valid = (1 <= cw <= 1280 and 1 <= ch <= 960 and 1 <= cparam <= 100 and 128 <= cplen <= 262144)
+                    else:
+                        bpp = 2 if cparam == 3 else (1 if cparam == 2 else 0)
+                        valid = (bpp > 0 and 1 <= cw <= 1280 and 1 <= ch <= 960 and cplen == cw * ch * bpp)
+                    if valid:
+                        header_idx = idx
+                        kind, w, h, param, payload_len = cand_kind, cw, ch, cparam, cplen
+                        break
+                    search_pos = idx + 1
+
+                if header_idx < 0:
+                    if b"=== " in self.buf and (time.time() - t0) > 0.4:
+                        sample = bytes(self.buf[:48])
+                        self.buf.clear()
+                        raise RuntimeError(f"REPL stuck in paste mode: {sample!r}")
+                    tb_idx = self.buf.find(b"Traceback")
+                    if tb_idx >= 0 and b">>>" in self.buf[tb_idx:]:
+                        err = bytes(self.buf[tb_idx : tb_idx + 160]).decode("utf-8", errors="replace").strip()
+                        self.buf.clear()
+                        raise RuntimeError(f"Board Python exception: {err}")
+                    if b"MCV_STOP" in self.buf and b">>>" in self.buf[self.buf.find(b"MCV_STOP"):]:
+                        self.buf.clear()
+                        raise RuntimeError("Stream stopped by board (MCV_STOP)")
+
+            if header_idx >= 0:
+                need = header_idx + 13 + payload_len + 2
+                if len(self.buf) >= need:
+                    meta = bytes(self.buf[:header_idx]).decode("utf-8", errors="replace")
+                    frame = bytes(self.buf[header_idx:need])
+                    crc_calc = crc16_ccitt(frame[:-2])
+                    crc_wire = struct.unpack("<H", frame[-2:])[0]
+                    if crc_calc != crc_wire:
+                        # Resync in-place past false sync / corrupt frame instead of aborting stream
+                        del self.buf[: header_idx + 2]
+                        header_idx = -1
+                        search_pos = 0
+                        continue
+                    del self.buf[:need]
+                    return kind, w, h, param, frame[13:-2], meta
+
+            chunk = _read_serial_chunk(ser)
+            if chunk:
+                self.buf.extend(chunk)
+                # Prevent unbounded buffer growth if line noise precedes sync
+                if header_idx < 0 and len(self.buf) > 512 * 1024:
+                    del self.buf[: len(self.buf) - 4096]
+                    search_pos = 0
+
+        raise TimeoutError(
+            f"Timed out waiting for stream frame (buf={len(self.buf)} B, hdr={header_idx}, sample={bytes(self.buf[:48])!r})"
+        )
 
 
 ONCHIP_LIVE_HELPER = """import csi, image, proto
@@ -151,7 +371,7 @@ _LAB_TH = [
     (15, 85, -25,  40, -128, -18),
 ]
 _COLORS = (0xFFE0, 0x07FF, 0xF81F)
-def _mcv_step(mode, scale):
+def _mcv_step(mode, scale, jpeg_q=0):
     img = csi.snapshot()
     info = "RAW"
     if mode == 1:
@@ -194,7 +414,34 @@ def _mcv_step(mode, scale):
         else:
             info = "LINE none"
     print("MCV|" + info)
-    proto.send_image(img, scale=scale)
+    if jpeg_q > 0:
+        proto.send_jpeg(img, quality=jpeg_q, scale=scale)
+    else:
+        proto.send_image(img, scale=scale)
+def _mcv_stream(mode, scale, jpeg_q=75):
+    jq_save = jpeg_q if jpeg_q > 0 else 75
+    try:
+        while True:
+            while True:
+                ch = proto.poll_rx()
+                if ch < 0:
+                    break
+                if ch == 3:
+                    print("MCV_STOP")
+                    return
+                elif 48 <= ch <= 53:
+                    mode = ch - 48
+                elif ch == 97:
+                    scale = 1
+                elif ch == 98:
+                    scale = 2
+                elif ch == 106:
+                    jpeg_q = jq_save
+                elif ch == 114:
+                    jpeg_q = 0
+            _mcv_step(mode, scale, jpeg_q)
+    except KeyboardInterrupt:
+        print("MCV_STOP")
 """
 
 
@@ -205,18 +452,71 @@ MODE_B_REPL_CMD = (
     "s2=csi.stream_stats();"
     "b3=csi.stream_find_blobs([(180,255)],framesize=csi.HD,pixformat=csi.GRAYSCALE);"
     "s3=csi.stream_stats();"
+    "b4=csi.stream_find_blobs([(180,255)],framesize=csi.HD960,pixformat=csi.GRAYSCALE);"
+    "s4=csi.stream_stats();"
     "print('MODEB|QVGA:',s1['strip_ram_bytes']//1024,'KB post=',s1['post_frame_us'],'us ovr=',s1['overruns'],'blobs=',len(b1),"
     "'| VGA:',s2['strip_ram_bytes']//1024,'KB post=',s2['post_frame_us'],'us ovr=',s2['overruns'],'blobs=',len(b2),"
-    "'| HD720p:',s3['strip_ram_bytes']//1024,'KB total=',s3['total_us'],'us ovr=',s3['overruns'],'blobs=',len(b3))"
+    "'| HD720p:',s3['strip_ram_bytes']//1024,'KB total=',s3['total_us'],'us ovr=',s3['overruns'],'blobs=',len(b3),"
+    "'| HD960p:',s4['strip_ram_bytes']//1024,'KB total=',s4['total_us'],'us ovr=',s4['overruns'],'blobs=',len(b4))"
 )
 
 
-def upload_paste(ser, code: str) -> str:
-    ser.read_all()
-    ser.write(b"\x05" + code.encode("utf-8") + b"\x04")
+def upload_paste(ser, code: str, timeout: float = 2.5) -> str:
+    # Ensure clean >>> prompt (never nest Ctrl-E inside an already-open paste mode)
+    ser.write(b"\x03\x03\r")
     ser.flush()
-    time.sleep(0.35)
-    return ser.read_all().decode("utf-8", errors="replace")
+    time.sleep(0.15)
+    ser.read_all()
+
+    # Enter paste mode and verify '=== ' prompt before streaming code
+    entered_paste = False
+    for _ in range(2):
+        ser.write(b"\x05")
+        ser.flush()
+        t_paste = time.time()
+        pbuf = bytearray()
+        while time.time() - t_paste < 0.4:
+            chunk = ser.read(256)
+            if chunk:
+                pbuf.extend(chunk)
+                if b"=== " in pbuf:
+                    entered_paste = True
+                    break
+        if entered_paste:
+            break
+        ser.write(b"\x03\r")
+        ser.flush()
+        time.sleep(0.1)
+        ser.read_all()
+    if not entered_paste:
+        raise RuntimeError("Failed to enter MicroPython REPL paste mode ('=== ' not received)")
+    ser.read_all()
+
+    # Stream line-by-line (chunking long lines <= 96 B) and drain echo so
+    # STM32 UART3 2 KB circular DMA RX ring on COM6 can NEVER overrun
+    for line in code.splitlines():
+        raw_line = (line + "\r").encode("utf-8")
+        for off in range(0, len(raw_line), 96):
+            ser.write(raw_line[off : off + 96])
+            ser.flush()
+            time.sleep(0.010)
+            ser.read_all()
+
+    # Send Ctrl-D ONCE and wait until MicroPython returns to '>>> ' prompt
+    # (never send a second Ctrl-D on an empty prompt, which triggers soft reboot!)
+    out = bytearray()
+    ser.write(b"\x04")
+    ser.flush()
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        chunk = _read_serial_chunk(ser)
+        if chunk:
+            out.extend(chunk)
+            if out.rstrip().endswith(b">>>"):
+                return out.decode("utf-8", errors="replace")
+    raise TimeoutError(
+        f"upload_paste timed out after {timeout:.1f}s (got {len(out)} B: {bytes(out[-80:])!r})"
+    )
 
 
 def run_self_test() -> int:
@@ -262,9 +562,33 @@ def run_self_test() -> int:
     w, h, pixfmt, payload, meta = grab_one_frame(mock, scale=1, timeout=1.0)
     assert (w, h, pixfmt) == (2, 2, 3) and payload == raw_rgb and "MCV|TEST" in meta
 
+    # 4b. Continuous FrameStreamReader back-to-back JPEG + RAW stream test (leftover preservation)
+    fake_jpg = b"\xff\xd8" + (b"\x11\x22" * 80) + b"\xff\xd9"
+    jhdr = struct.pack("<3sHHBBI", b"\xaa\x55\x21", 320, 240, 75, 0, len(fake_jpg))
+    jcrc = crc16_ccitt(jhdr + fake_jpg)
+    stream_wire = (
+        b"MCV|JPG_1\r\n" + jhdr + fake_jpg + struct.pack("<H", jcrc)
+        + b"MCV|RAW_2\r\n" + hdr + raw_rgb + struct.pack("<H", crc)
+    )
+    reader = FrameStreamReader()
+    smock = _MockSerial(stream_wire)
+    k1, w1, h1, q1, p1, m1 = reader.read_frame(smock, timeout=1.0)
+    assert (k1, w1, h1, q1) == ("jpeg", 320, 240, 75) and p1 == fake_jpg and "MCV|JPG_1" in m1
+    k2, w2, h2, f2, p2, m2 = reader.read_frame(smock, timeout=1.0)
+    assert (k2, w2, h2, f2) == ("raw", 2, 2, 3) and p2 == raw_rgb and "MCV|RAW_2" in m2
+
+    # 4c. FrameStreamReader rejects nonzero reserved byte & resyncs past CRC-corrupt frame in-place
+    bad_resv = struct.pack("<3sHHBBI", b"\xaa\x55\x21", 320, 240, 75, 0x99, 200000)
+    corrupt_raw = bytearray(hdr + raw_rgb + struct.pack("<H", crc))
+    corrupt_raw[-1] ^= 0xFF
+    resync_mock = _MockSerial(bad_resv + bytes(corrupt_raw) + b"MCV|OK\r\n" + jhdr + fake_jpg + struct.pack("<H", jcrc))
+    reader.reset()
+    k3, w3, h3, q3, p3, m3 = reader.read_frame(resync_mock, timeout=1.0)
+    assert (k3, w3, h3, q3) == ("jpeg", 320, 240, 75) and p3 == fake_jpg and "MCV|OK" in m3
+
     # 5. Validate MODE_B_REPL_CMD against the real single-return + stream_stats() API contract
     class _FakeCsi:
-        QVGA, VGA, HD = 3, 4, 5
+        QVGA, VGA, HD, HD960 = 3, 4, 5, 6
         RGB565, GRAYSCALE = 3, 2
 
         def __init__(self) -> None:
@@ -291,15 +615,20 @@ def run_self_test() -> int:
     captured = []
     ns = {"csi": _FakeCsi(), "image": _FakeImage(), "print": lambda *a: captured.append(" ".join(map(str, a)))}
     exec(MODE_B_REPL_CMD, ns)
-    assert len(captured) == 1 and captured[0].startswith("MODEB|QVGA: 10 KB") and "HD720p: 20 KB" in captured[0]
+    assert (
+        len(captured) == 1
+        and captured[0].startswith("MODEB|QVGA: 10 KB")
+        and "HD720p: 20 KB" in captured[0]
+        and "HD960p: 20 KB" in captured[0]
+    )
 
-    print("[PASS] grab_frame.py self-test OK (CRC16 + RGB565/Gray + frame parse + Mode B API)")
+    print("[PASS] grab_frame.py self-test OK (CRC16 + RGB565/Gray + FrameStreamReader + Mode B 960p API)")
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="minorCV UART Frame Grabber & Live Preview")
-    ap.add_argument("--port", default="COM6")
+    ap.add_argument("--port", default="auto", help="Serial port (default: auto-detect USB CDC / CH343)")
     ap.add_argument("--baud", type=int, default=921600)
     ap.add_argument("--scale", type=int, default=2, help="Downscale factor (2 -> 160x120 matching LCD)")
     ap.add_argument("--skip", type=int, default=3, help="Warm-up frames to skip before capture")
@@ -316,7 +645,15 @@ def main() -> int:
     if serial is None:
         raise RuntimeError("pyserial is required for hardware UART mode (pip install pyserial)")
 
-    with serial.Serial(args.port, args.baud, timeout=0.1) as ser:
+    port = auto_detect_port(args.port)
+    print(f"[CONNECT] Opening {port} @ {args.baud} bps...")
+    with serial.Serial(port, args.baud, timeout=0.05) as ser:
+        try:
+            ser.set_buffer_size(rx_size=262144, tx_size=16384)
+        except Exception:
+            pass
+        ser.dtr = True
+        time.sleep(0.15)
         wake_repl(ser)
         if not args.no_init:
             print(exec_repl(ser, "import csi, proto; csi.init(); csi.set_pixformat(csi.RGB565); csi.set_framesize(csi.QVGA)", wait=0.8))
@@ -348,7 +685,7 @@ def main() -> int:
             upload_paste(ser, ONCHIP_LIVE_HELPER)
 
             root = tk.Tk()
-            root.title(f"minorCV Live Silicon Inspector — OpenMV4 H7 R2 ({args.port} @ {args.baud})")
+            root.title(f"minorCV Live Silicon Inspector — OpenMV4 H7 R2 ({port} @ {args.baud})")
             root.configure(bg="#181b20")
             root.lift()
             root.attributes("-topmost", True)
@@ -386,19 +723,26 @@ def main() -> int:
             info = tk.Label(root, text="Starting live STM32H743 stream...", bg="#181b20", fg="#58a6ff", font=("Consolas", 10, "bold"))
             info.pack(pady=2)
 
-            mode_b_lbl = tk.Label(root, text="Mode B Zero-FB: click button below to run live QVGA/VGA/HD 720p check on chip", bg="#181b20", fg="#8b949e", font=("Consolas", 9))
+            mode_b_lbl = tk.Label(root, text="Mode B Zero-FB: click button below to run live QVGA/VGA/720p/960p check on chip", bg="#181b20", fg="#8b949e", font=("Consolas", 9))
             mode_b_lbl.pack(pady=2)
 
             btn_bar = tk.Frame(root, bg="#181b20", pady=6)
             btn_bar.pack()
 
             def run_mode_b():
+                if mode_b_busy["active"]:
+                    return
                 mode_b_busy["active"] = True
-                mode_b_lbl.configure(text="Running Mode B Zero-FB on STM32H743 (QVGA/VGA/HD720p)...", fg="#d29922")
+                mode_b_lbl.configure(text="Running Mode B Zero-FB on STM32H743 (QVGA/VGA/720p/960p)...", fg="#d29922")
                 root.update()
                 try:
-                    out = exec_repl(ser, MODE_B_REPL_CMD, wait=0.9)
-                    line = next((l.strip() for l in out.splitlines() if l.strip().startswith("MODEB|")), out.strip()[:120])
+                    out = exec_repl(ser, MODE_B_REPL_CMD, wait_prompt=True, timeout=6.0)
+                    exec_repl(ser, "csi.set_framesize(csi.QVGA); csi.set_pixformat(csi.RGB565); csi.snapshot()", wait_prompt=True, timeout=3.5)
+                    if "Traceback" in out:
+                        raise RuntimeError(out[out.find("Traceback"):].strip()[:140])
+                    line = next((l.strip()[6:] for l in out.splitlines() if l.strip().startswith("MODEB|")), None)
+                    if not line:
+                        raise RuntimeError("Missing MODEB output")
                     mode_b_lbl.configure(text=line, fg="#3fb950")
                 except Exception as exc:
                     mode_b_lbl.configure(text=f"Mode B ERR: {exc}", fg="#f85149")
@@ -411,7 +755,7 @@ def main() -> int:
                     write_png_rgb24(fn, last_frame["w"], last_frame["h"], last_frame["rgb"])
                     mode_b_lbl.configure(text=f"Saved lossless PNG -> {fn}", fg="#3fb950")
 
-            tk.Button(btn_bar, text="Test Mode B Zero-FB (QVGA/VGA/720p)", command=run_mode_b,
+            tk.Button(btn_bar, text="Test Mode B Zero-FB (QVGA/VGA/720p/960p)", command=run_mode_b,
                       bg="#238636", fg="#ffffff", font=("Consolas", 9, "bold"), relief="flat", padx=10, pady=4).pack(side="left", padx=6)
             tk.Button(btn_bar, text="Save PNG Snapshot", command=save_snap,
                       bg="#1f6feb", fg="#ffffff", font=("Consolas", 9, "bold"), relief="flat", padx=10, pady=4).pack(side="left", padx=6)
@@ -457,8 +801,10 @@ def main() -> int:
         write_png_rgb24(args.out, w, h, rgb24)
         print(f"[SAVED] {args.out}")
         if args.swap:
+            import os
             rgb24_sw = decode_frame_to_rgb24(w, h, pixfmt, raw, swap_bytes=True)
-            sw_path = args.out.replace(".png", "_swapped.png")
+            stem, ext = os.path.splitext(args.out)
+            sw_path = f"{stem}_swapped{ext or '.png'}"
             write_png_rgb24(sw_path, w, h, rgb24_sw)
             print(f"[SAVED] {sw_path}")
     return 0

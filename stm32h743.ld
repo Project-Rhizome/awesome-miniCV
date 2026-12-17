@@ -14,6 +14,7 @@ ENTRY(Reset_Handler)
 
 /* Memory region sizing constants */
 _MIN_STACK_SIZE  = 0x00008000; /*  32 KB minimum reserved main stack in DTCM      */
+_BOOT_MAGIC_SIZE = 0x00000020; /*  32 B reserved cross-reset DFU/USB magic slots  */
 _FB_POOL_SIZE    = 0x00064000; /* 400 KB shared vision pool (_fb_base .. _fb_end) */
 _D2_DMA_SIZE     = 0x00008000; /*  32 KB UART / peripheral DMA pool in D2 SRAM    */
 _D2_HEAP_SIZE    = 0x00010000; /*  64 KB hard-capped newlib small heap in D2 SRAM */
@@ -21,19 +22,25 @@ _D2_MPY_GC_SIZE  = 0x00020000; /* 128 KB MicroPython GC Heap strictly in D2 SRAM
 
 MEMORY
 {
-    ITCM     (rx) : ORIGIN = 0x00000000, LENGTH = 64K
-    FLASH    (rx) : ORIGIN = 0x08000000, LENGTH = 2048K
-    DTCM     (rw) : ORIGIN = 0x20000000, LENGTH = 128K
-    AXI_SRAM (rw) : ORIGIN = 0x24000000, LENGTH = 512K
-    D2_SRAM  (rw) : ORIGIN = 0x30000000, LENGTH = 288K
-    D3_SRAM  (rw) : ORIGIN = 0x38000000, LENGTH = 64K
+    ITCM        (rx) : ORIGIN = 0x00000000, LENGTH = 64K
+    FLASH       (rx) : ORIGIN = 0x08000000, LENGTH = 1792K
+    USER_CFG    (rx) : ORIGIN = 0x081C0000, LENGTH = 128K
+    USER_SCRIPT (rx) : ORIGIN = 0x081E0000, LENGTH = 128K
+    DTCM        (rw) : ORIGIN = 0x20000000, LENGTH = 128K
+    AXI_SRAM    (rw) : ORIGIN = 0x24000000, LENGTH = 512K
+    D2_SRAM     (rw) : ORIGIN = 0x30000000, LENGTH = 288K
+    D3_SRAM     (rw) : ORIGIN = 0x38000000, LENGTH = 64K
 }
 
 /* Export exact physical region boundaries for runtime diagnostics */
-__itcm_start__     = ORIGIN(ITCM);
-__itcm_end__       = ORIGIN(ITCM)     + LENGTH(ITCM);
-__flash_start__    = ORIGIN(FLASH);
-__flash_end__      = ORIGIN(FLASH)    + LENGTH(FLASH);
+__itcm_start__        = ORIGIN(ITCM);
+__itcm_end__          = ORIGIN(ITCM)        + LENGTH(ITCM);
+__flash_start__       = ORIGIN(FLASH);
+__flash_end__         = ORIGIN(FLASH)       + LENGTH(FLASH);
+__user_cfg_start__    = ORIGIN(USER_CFG);
+__user_cfg_end__      = ORIGIN(USER_CFG)    + LENGTH(USER_CFG);
+__user_script_start__ = ORIGIN(USER_SCRIPT);
+__user_script_end__   = ORIGIN(USER_SCRIPT) + LENGTH(USER_SCRIPT);
 __dtcm_start__     = ORIGIN(DTCM);
 __dtcm_end__       = ORIGIN(DTCM)     + LENGTH(DTCM);
 __axi_sram_start__ = ORIGIN(AXI_SRAM);
@@ -43,10 +50,12 @@ __d2_sram_end__    = ORIGIN(D2_SRAM)  + LENGTH(D2_SRAM);
 __d3_sram_start__  = ORIGIN(D3_SRAM);
 __d3_sram_end__    = ORIGIN(D3_SRAM)  + LENGTH(D3_SRAM);
 
-/* Main stack top at top of DTCM (8-byte aligned) */
-_estack         = (__dtcm_end__ & ~7);
-__stack_top__   = _estack;
-__stack_limit__ = _estack - _MIN_STACK_SIZE;
+/* Main stack top at top of DTCM (8-byte aligned) + 32 B reserved boot magic slot */
+_estack              = (__dtcm_end__ & ~7);
+__stack_top__        = _estack;
+__stack_limit__      = _estack - _MIN_STACK_SIZE;
+__boot_magic_start__ = __stack_limit__ - _BOOT_MAGIC_SIZE;
+__boot_magic_end__   = __stack_limit__;
 
 SECTIONS
 {
@@ -184,9 +193,9 @@ SECTIONS
         __dtcm_hot_end__ = .;
     } > DTCM
 
-    /* Link-time guard: ensure DTCM static data never collides with 32 KB stack */
-    ASSERT(__dtcm_hot_end__ <= __stack_limit__,
-           "ERROR: DTCM static usage exceeds limit (must preserve 32 KB main stack)!")
+    /* Link-time guard: ensure DTCM static data never collides with boot magic or 32 KB stack */
+    ASSERT(__dtcm_hot_end__ <= __boot_magic_start__,
+           "ERROR: DTCM static usage exceeds limit (must preserve 32 B boot magic + 32 KB main stack)!")
 
     /* ------------------------------------------------------------------------
      * 3. AXI SRAM (D1, 512 KB):

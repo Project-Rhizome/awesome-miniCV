@@ -6,6 +6,7 @@
 #include "cortex_m7_cache.h"
 #include "mem_layout.h"
 #include "stm32h743_regs.h"
+#include "usb_cdc.h"
 
 #include <string.h>
 
@@ -58,7 +59,7 @@
 #endif
 
 #define UART_TX_RING_SIZE   (2048U)
-#define UART_RX_RING_SIZE   (512U)
+#define UART_RX_RING_SIZE   (2048U)
 
 /* Non-Cacheable D2 SRAM (.d2_dma) ring buffers — zero cache maintenance needed */
 MEM_SECTION_D2_DMA static uint8_t s_uart_tx_ring[UART_TX_RING_SIZE];
@@ -68,7 +69,9 @@ static volatile uint16_t s_tx_head      = 0U;
 static volatile uint16_t s_tx_tail      = 0U;
 static volatile uint16_t s_tx_dma_len   = 0U;
 static volatile uint8_t  s_tx_dma_busy  = 0U;
-static uint16_t          s_rx_tail      = 0U;
+static uint16_t          s_rx_tail         = 0U;
+static volatile uint8_t  s_uart_claimed    = 0U;
+static volatile uint8_t  s_console_via_usb = 0U;
 
 static inline uint32_t uart_irq_lock(void) {
     uint32_t primask;
@@ -139,12 +142,11 @@ void DMA1_Stream0_IRQHandler(void) {
     uart_dma_kick_tx_locked();
 }
 
-#define DFU_MAGIC_ADDR      (0x20017FF0UL) /* DTCM (uncached, always clocked at reset, survives SYSRESETREQ) */
-#define DFU_MAGIC_VALUE     (0xDF00B007UL)
 #define STM32H7_ROM_DFU_VT  (0x1FF09800UL) /* ST AN2606 STM32H743 Rev Y/V System Bootloader */
 
-void board_enter_dfu(void) {
-    *(volatile uint32_t *)DFU_MAGIC_ADDR = DFU_MAGIC_VALUE;
+static board_reset_cause_t s_reset_cause = BOARD_RESET_POWER;
+
+void board_reset(void) {
     __asm__ volatile("dsb\nisb" ::: "memory");
     /* SCB->AIRCR = VECTKEY(0x05FA) | SYSRESETREQ(1 << 2) */
     *(volatile uint32_t *)0xE000ED0CUL = 0x05FA0004UL;
@@ -153,23 +155,98 @@ void board_enter_dfu(void) {
     }
 }
 
+board_reset_cause_t board_reset_cause(void) {
+    return s_reset_cause;
+}
+
+const char *board_reset_cause_name(void) {
+    switch (s_reset_cause) {
+    case BOARD_RESET_WATCHDOG: return "WDT";
+    case BOARD_RESET_SOFT:     return "SOFT";
+    case BOARD_RESET_PIN:      return "PIN";
+    default:                   return "POWER";
+    }
+}
+
+int board_wdt_init(uint32_t timeout_ms) {
+    if (timeout_ms < 10U || timeout_ms > 32000U) {
+        return -1;
+    }
+    /* IWDG1 runs on 32 kHz LSI:
+     *   PR=4 (/64  -> 500 Hz = 2 ms/tick, up to 8190 ms)
+     *   PR=6 (/256 -> 125 Hz = 8 ms/tick, up to 32768 ms) */
+    uint32_t pr;
+    uint32_t rlr;
+    if (timeout_ms <= 8000U) {
+        pr  = 4UL;
+        rlr = (timeout_ms / 2U);
+    } else {
+        pr  = 6UL;
+        rlr = (timeout_ms / 8U);
+    }
+    if (rlr > 0U) {
+        rlr -= 1U;
+    }
+    if (rlr > 4095U) {
+        rlr = 4095U;
+    }
+
+    IWDG1->KR = IWDG_KEY_ENABLE;
+    IWDG1->KR = IWDG_KEY_UNLOCK;
+    uint32_t guard = 1000000UL;
+    while ((IWDG1->SR & IWDG_SR_PVU) != 0U && --guard > 0U) {
+    }
+    IWDG1->PR = pr;
+    guard = 1000000UL;
+    while ((IWDG1->SR & IWDG_SR_RVU) != 0U && --guard > 0U) {
+    }
+    IWDG1->RLR = rlr;
+    guard = 1000000UL;
+    while ((IWDG1->SR & (IWDG_SR_PVU | IWDG_SR_RVU)) != 0U && --guard > 0U) {
+    }
+    IWDG1->KR = IWDG_KEY_RELOAD;
+    return 0;
+}
+
+void board_wdt_feed(void) {
+    IWDG1->KR = IWDG_KEY_RELOAD;
+}
+
+void board_enter_dfu(void) {
+    usb_cdc_disconnect();
+    *(volatile uint32_t *)BOOT_MAGIC_DFU_ADDR = BOOT_MAGIC_DFU_VAL;
+    board_reset();
+}
+
 void board_early_init(void) {
     /* 0. Software-requested jump into factory ROM USB DFU right after clean HW reset
      *    (clocks are default 64 MHz HSI, caches & peripherals are clean at reset!) */
-    if (*(volatile uint32_t *)DFU_MAGIC_ADDR == DFU_MAGIC_VALUE) {
-        *(volatile uint32_t *)DFU_MAGIC_ADDR = 0UL;
+    if (*(volatile uint32_t *)BOOT_MAGIC_DFU_ADDR == BOOT_MAGIC_DFU_VAL) {
+        *(volatile uint32_t *)BOOT_MAGIC_DFU_ADDR = 0UL;
         __asm__ volatile("dsb\nisb" ::: "memory");
         volatile uint32_t *vt = (volatile uint32_t *)STM32H7_ROM_DFU_VT;
         uint32_t boot_sp = vt[0];
         uint32_t boot_pc = vt[1];
         *(volatile uint32_t *)0xE000ED08UL = STM32H7_ROM_DFU_VT; /* SCB->VTOR */
         __asm__ volatile(
-            "cpsie i\n"
+            "dsb\n"
+            "isb\n"
             "msr msp, %0\n"
+            "cpsie i\n"
             "bx  %1\n"
             :: "r"(boot_sp), "r"(boot_pc) : "memory"
         );
     }
+
+    /* 0b. Defensive cleanup after ROM DFU :leave (which jumps to 0x08000000
+     *     without a hardware reset): mask & clear all NVIC IRQs and SysTick so
+     *     no stale ROM USB/timer interrupt can fire before board_init(). */
+    SYSTICK->CTRL = 0UL;
+    for (uint32_t i = 0U; i < 5U; ++i) {
+        NVIC_ICER[i] = 0xFFFFFFFFUL;
+        NVIC_ICPR[i] = 0xFFFFFFFFUL;
+    }
+    __asm__ volatile("dsb\nisb" ::: "memory");
 
     /* 1. Configure MPU domain cacheability (.d2_dma Non-Cacheable, AXI Write-Back)
      *    and enable Cortex-M7 L1 I-Cache & D-Cache */
@@ -177,8 +254,9 @@ void board_early_init(void) {
     scb_enable_icache();
     scb_enable_dcache();
 
-    /* 2. Power supply config: LDO enable + Voltage Scale 1 (VOS1) */
-    PWR->CR3 = (PWR->CR3 & ~PWR_CR3_SCUEN) | PWR_CR3_LDOEN;
+    /* 2. Power supply config: LDO enable + USB 3.3V supply detector/regulator
+     *    (enable USB33DEN|USBREGEN right at POR before SCUEN locks PWR->CR3!) */
+    PWR->CR3 = (PWR->CR3 & ~PWR_CR3_SCUEN) | PWR_CR3_LDOEN | PWR_CR3_USB33DEN | PWR_CR3_USBREGEN;
     while ((PWR->CSR1 & PWR_CSR1_ACTVOSRDY) == 0U) {
     }
 
@@ -195,9 +273,14 @@ void board_early_init(void) {
     }
 #endif
 
-    /* 3. Ensure 64 MHz HSI is ON and ready */
+    /* 3. Ensure 64 MHz HSI is ON and ready, and switch SYSCLK to HSI before touching PLL1 */
     RCC->CR |= RCC_CR_HSION;
     while ((RCC->CR & RCC_CR_HSIRDY) == 0U) {
+    }
+    if ((RCC->CFGR & RCC_CFGR_SWS_Msk) != 0UL) {
+        RCC->CFGR &= ~RCC_CFGR_SW_Msk;
+        while ((RCC->CFGR & RCC_CFGR_SWS_Msk) != 0UL) {
+        }
     }
 
     /* 4. Disable PLL1 before reprogramming */
@@ -239,6 +322,22 @@ void board_early_init(void) {
 }
 
 void board_init(void) {
+    /* Capture and clear hardware reset cause flags */
+    uint32_t rsr = RCC->RSR;
+    if (*(volatile uint32_t *)BOOT_MAGIC_USB_RETRY_ADDR == BOOT_MAGIC_USB_RETRY_VAL) {
+        /* 1-shot cold-POR USB PHY latch recovery soft-reset -> report POWER */
+        s_reset_cause = BOARD_RESET_POWER;
+    } else if ((rsr & RCC_RSR_IWDG1RSTF) != 0U) {
+        s_reset_cause = BOARD_RESET_WATCHDOG;
+    } else if ((rsr & RCC_RSR_SFTRSTF) != 0U) {
+        s_reset_cause = BOARD_RESET_SOFT;
+    } else if ((rsr & RCC_RSR_PINRSTF) != 0U && (rsr & RCC_RSR_PORRSTF) == 0U) {
+        s_reset_cause = BOARD_RESET_PIN;
+    } else {
+        s_reset_cause = BOARD_RESET_POWER;
+    }
+    RCC->RSR |= RCC_RSR_RMVF;
+
     s_tx_head = s_tx_tail = s_tx_dma_len = 0U;
     s_tx_dma_busy = 0U;
     s_rx_tail = 0U;
@@ -295,19 +394,18 @@ void board_init(void) {
     NVIC_ISER[NVIC_IRQ_DMA1_STREAM0 >> 5] = (1UL << (NVIC_IRQ_DMA1_STREAM0 & 31U));
 
     /* Configure Console USART with DMA TX + RX enabled */
-    CONSOLE_USART->CR1 = 0U;
-    CONSOLE_USART->CR2 = 0U;
-    CONSOLE_USART->CR3 = USART_CR3_DMAT | USART_CR3_DMAR | USART_CR3_OVRDIS;
-    CONSOLE_USART->BRR = (HW_APB_UART_CLK_HZ + (HW_CONSOLE_BAUD / 2U)) / HW_CONSOLE_BAUD;
-    CONSOLE_USART->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_UE;
+    CONSOLE_USART->CR1   = 0U;
+    CONSOLE_USART->CR2   = 0U;
+    CONSOLE_USART->CR3   = USART_CR3_DMAT | USART_CR3_DMAR | USART_CR3_OVRDIS;
+    CONSOLE_USART->PRESC = 0U;
+    CONSOLE_USART->BRR   = (HW_APB_UART_CLK_HZ + (HW_CONSOLE_BAUD / 2U)) / HW_CONSOLE_BAUD;
+    CONSOLE_USART->CR1   = USART_CR1_TE | USART_CR1_RE | USART_CR1_UE;
+
+    /* Bring up native single-cable USB 2.0 Full-Speed CDC-ACM on PA11/PA12 */
+    usb_cdc_init();
 }
 
-void board_uart_putc(char c) {
-    uint8_t byte = (uint8_t)c;
-    board_uart_write_raw(&byte, 1U);
-}
-
-int board_uart_try_getc(void) {
+static int hw_uart_ring_try_getc(void) {
     uint16_t rx_head = (uint16_t)((UART_RX_RING_SIZE - (uint16_t)DMA1->STREAM[1].NDTR) % UART_RX_RING_SIZE);
     if (rx_head != s_rx_tail) {
         int ch = (int)s_uart_rx_ring[s_rx_tail];
@@ -317,17 +415,7 @@ int board_uart_try_getc(void) {
     return -1;
 }
 
-int board_uart_getc(void) {
-    for (;;) {
-        int ch = board_uart_try_getc();
-        if (ch >= 0) {
-            return ch;
-        }
-        __asm__ volatile("wfi");
-    }
-}
-
-void board_uart_write_raw(const uint8_t *buf, size_t len) {
+static void hw_uart_ring_write_raw(const uint8_t *buf, size_t len) {
     size_t i = 0U;
     while (i < len) {
         uint32_t key = uart_irq_lock();
@@ -345,6 +433,150 @@ void board_uart_write_raw(const uint8_t *buf, size_t len) {
             __asm__ volatile("wfi");
         }
     }
+}
+
+void board_uart_putc(char c) {
+    uint8_t byte = (uint8_t)c;
+    board_uart_write_raw(&byte, 1U);
+}
+
+int board_uart_try_getc(void) {
+    int usb_ch = usb_cdc_try_getc();
+    if (usb_ch >= 0) {
+        s_console_via_usb = 1U;
+        return usb_ch;
+    }
+    if (!s_uart_claimed) {
+        int uart_ch = hw_uart_ring_try_getc();
+        if (uart_ch >= 0) {
+            s_console_via_usb = 0U;
+            return uart_ch;
+        }
+    }
+    return -1;
+}
+
+int board_uart_consume_if(uint8_t target) {
+    if (usb_cdc_consume_if(target)) {
+        s_console_via_usb = 1U;
+        return 1;
+    }
+    if (!s_uart_claimed) {
+        uint16_t rx_head = (uint16_t)((UART_RX_RING_SIZE - (uint16_t)DMA1->STREAM[1].NDTR) % UART_RX_RING_SIZE);
+        uint16_t cur = s_rx_tail;
+        while (cur != rx_head) {
+            if (s_uart_rx_ring[cur] == target) {
+                s_rx_tail = (uint16_t)((cur + 1U) % UART_RX_RING_SIZE);
+                s_console_via_usb = 0U;
+                return 1;
+            }
+            cur = (uint16_t)((cur + 1U) % UART_RX_RING_SIZE);
+        }
+    }
+    return 0;
+}
+
+int board_uart_getc(void) {
+    for (;;) {
+        int ch = board_uart_try_getc();
+        if (ch >= 0) {
+            return ch;
+        }
+        __asm__ volatile("wfi");
+    }
+}
+
+void board_uart_write_raw(const uint8_t *buf, size_t len) {
+    /* When an interactive host is actively communicating over native USB 2.0 FS CDC,
+     * stream directly to USB CDC without stalling on 921.6 kbps USART3 TX FIFO!
+     * Falls back seamlessly to USART3 whenever USB DTR drops or host talks on UART3. */
+    if (s_console_via_usb && usb_cdc_is_connected()) {
+        usb_cdc_write(buf, len);
+        return;
+    }
+    if (!usb_cdc_is_connected()) {
+        s_console_via_usb = 0U;
+    }
+    if (!s_uart_claimed) {
+        hw_uart_ring_write_raw(buf, len);
+    }
+    if (usb_cdc_is_connected()) {
+        usb_cdc_write(buf, len);
+    }
+}
+
+int board_usb_connected(void) {
+    return usb_cdc_is_connected();
+}
+
+static void uart_wait_tx_idle(void) {
+    while (s_tx_dma_busy || s_tx_head != s_tx_tail) {
+        __asm__ volatile("wfi");
+    }
+    /* Wait until USART shift register finishes clocking out the final stop bit
+     * before disabling UE or switching BRR (prevents chopping the last 1-2 bytes!). */
+    uint32_t t0 = board_millis();
+    while ((CONSOLE_USART->ISR & USART_ISR_TC) == 0U &&
+           (uint32_t)(board_millis() - t0) < 50U) {
+        __asm__ volatile("nop");
+    }
+}
+
+int board_user_uart_claim(uint32_t baud) {
+    if (baud < 1200UL || baud > 4000000UL) {
+        return -1;
+    }
+    /* Select USART_PRESC so BRR always fits in 16-bit BRR[15:0] (even at 1200 baud!) */
+    uint32_t presc = 0UL;
+    uint32_t clk   = HW_APB_UART_CLK_HZ;
+    uint32_t brr   = (clk + (baud / 2U)) / baud;
+    if (brr > 65535UL) {
+        presc = 1UL; /* /2 -> 60 MHz (1200 baud -> BRR = 50000 <= 65535) */
+        clk   = HW_APB_UART_CLK_HZ / 2UL;
+        brr   = (clk + (baud / 2U)) / baud;
+    }
+    if (brr < 16UL || brr > 65535UL) {
+        return -1;
+    }
+    /* Wait for any pending console DMA TX & shift register to finish before changing baud */
+    uart_wait_tx_idle();
+    s_uart_claimed = 1U;
+    CONSOLE_USART->CR1  &= ~USART_CR1_UE;
+    CONSOLE_USART->PRESC = presc;
+    CONSOLE_USART->BRR   = brr;
+    CONSOLE_USART->CR1  |= USART_CR1_UE;
+    /* Flush stale console bytes from RX ring */
+    s_rx_tail = (uint16_t)((UART_RX_RING_SIZE - (uint16_t)DMA1->STREAM[1].NDTR) % UART_RX_RING_SIZE);
+    return 0;
+}
+
+void board_user_uart_release(void) {
+    if (!s_uart_claimed) {
+        return;
+    }
+    uart_wait_tx_idle();
+    CONSOLE_USART->CR1  &= ~USART_CR1_UE;
+    CONSOLE_USART->PRESC = 0UL;
+    CONSOLE_USART->BRR   = (HW_APB_UART_CLK_HZ + (HW_CONSOLE_BAUD / 2U)) / HW_CONSOLE_BAUD;
+    CONSOLE_USART->CR1  |= USART_CR1_UE;
+    /* Discard any unread user-UART RX bytes so external binary traffic never leaks into REPL stdin */
+    s_rx_tail = (uint16_t)((UART_RX_RING_SIZE - (uint16_t)DMA1->STREAM[1].NDTR) % UART_RX_RING_SIZE);
+    s_uart_claimed = 0U;
+}
+
+int board_user_uart_write(const uint8_t *buf, size_t len) {
+    if (!s_uart_claimed || buf == NULL) {
+        return -1;
+    }
+    hw_uart_ring_write_raw(buf, len);
+    return (int)len;
+}
+
+int board_user_uart_try_getc(void) {
+    if (!s_uart_claimed) {
+        return -1;
+    }
+    return hw_uart_ring_try_getc();
 }
 
 void board_uart_write(const char *buf, size_t len) {

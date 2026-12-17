@@ -39,8 +39,16 @@ extern uint8_t __bss_start__[];
 extern uint8_t __bss_end__[];
 extern uint8_t __dtcm_hot_start__[];
 extern uint8_t __dtcm_hot_end__[];
+extern uint8_t __boot_magic_start__[];
+extern uint8_t __boot_magic_end__[];
 extern uint8_t __stack_limit__[];
 extern uint8_t __stack_top__[];
+
+/* Linker-reserved 32-byte DTCM cross-reset magic slots (survive SYSRESETREQ) */
+#define BOOT_MAGIC_USB_RETRY_ADDR   (mem_addr(__boot_magic_start__) + 8U)
+#define BOOT_MAGIC_USB_RETRY_VAL    (0x55534252UL) /* "USBR" */
+#define BOOT_MAGIC_DFU_ADDR         (mem_addr(__boot_magic_start__) + 16U)
+#define BOOT_MAGIC_DFU_VAL          (0xDF00B007UL)
 
 /* AXI SRAM vision pool: _fb_base .. _fb_end (400 KB shared FB + fb_alloc) */
 extern uint8_t _fb_base[];

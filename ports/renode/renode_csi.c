@@ -230,8 +230,13 @@ int csi_set_pixformat(pixformat_t pixfmt) {
     if (pixfmt != PIXFORMAT_RGB565 && pixfmt != PIXFORMAT_GRAYSCALE) {
         return CSI_ERR_UNSUPPORTED;
     }
+    pixformat_t prev = s_pixfmt;
     s_pixfmt = pixfmt;
-    return renode_csi_reconfigure_fb();
+    int rc = renode_csi_reconfigure_fb();
+    if (rc != CSI_OK) {
+        s_pixfmt = prev;
+    }
+    return rc;
 }
 
 int csi_set_framesize(framesize_t framesize) {
@@ -242,10 +247,19 @@ int csi_set_framesize(framesize_t framesize) {
     if (csi_framesize_dims(framesize, &w, &h) != CSI_OK) {
         return CSI_ERR_INVALID;
     }
+    framesize_t prev_fs = s_framesize;
+    uint32_t    prev_w  = s_width;
+    uint32_t    prev_h  = s_height;
     s_framesize = framesize;
     s_width     = w;
     s_height    = h;
-    return renode_csi_reconfigure_fb();
+    int rc = renode_csi_reconfigure_fb();
+    if (rc != CSI_OK) {
+        s_framesize = prev_fs;
+        s_width     = prev_w;
+        s_height    = prev_h;
+    }
+    return rc;
 }
 
 int csi_snapshot(image_t *img, uint32_t timeout_ms) {
@@ -352,6 +366,9 @@ int csi_stream_find_blobs(
     if (out_count != NULL) { *out_count = 0U; }
     if (out_stats != NULL) { memset(out_stats, 0, sizeof(*out_stats)); }
     if (!s_initialized) { return CSI_ERR_NOT_READY; }
+    if (out_blobs == NULL || max_blobs == 0U || out_count == NULL) {
+        return CSI_ERR_INVALID;
+    }
 
     uint32_t w = 0U, h = 0U;
     if (csi_framesize_dims(framesize, &w, &h) != CSI_OK) {
@@ -432,4 +449,89 @@ int csi_stream_find_blobs(
     }
 
     return (rc == IMLIB_OK) ? CSI_OK : CSI_ERR_INVALID;
+}
+
+int csi_set_auto_exposure(int enable, int32_t exposure_us) {
+    (void)enable;
+    (void)exposure_us;
+    return s_initialized ? CSI_OK : CSI_ERR_NOT_READY;
+}
+
+int csi_set_auto_gain(int enable, int32_t gain_db) {
+    (void)enable;
+    (void)gain_db;
+    return s_initialized ? CSI_OK : CSI_ERR_NOT_READY;
+}
+
+int csi_set_auto_whitebal(int enable) {
+    (void)enable;
+    return s_initialized ? CSI_OK : CSI_ERR_NOT_READY;
+}
+
+int csi_stream_find_peak(
+    pixformat_t         pixfmt,
+    framesize_t         framesize,
+    uint8_t             min_luma,
+    csi_peak_t         *out_peak,
+    csi_stream_stats_t *out_stats,
+    uint32_t            timeout_ms
+) {
+    (void)timeout_ms;
+    if (out_peak != NULL) { memset(out_peak, 0, sizeof(*out_peak)); }
+    if (out_stats != NULL) { memset(out_stats, 0, sizeof(*out_stats)); }
+    if (!s_initialized) { return CSI_ERR_NOT_READY; }
+    if (out_peak == NULL) { return CSI_ERR_INVALID; }
+
+    uint32_t w = 0U, h = 0U;
+    if (csi_framesize_dims(framesize, &w, &h) != CSI_OK) { return CSI_ERR_INVALID; }
+    uint32_t bpp = image_bpp(pixfmt);
+    if (bpp == 0U) { return CSI_ERR_UNSUPPORTED; }
+
+    const uint32_t strip_lines = ((h % 8U) == 0U) ? 8U : 4U;
+    uint8_t  best_val = 0U;
+    uint16_t best_x   = 0U;
+    uint16_t best_y   = 0U;
+    uint32_t hits     = 0U;
+
+    dwt_init();
+    uint32_t cyc_start = dwt_cycles();
+
+    for (uint32_t y = 0U; y < h; ++y) {
+        const uint16_t *src = qvga_flash_row((y * RENODE_QVGA_H) / h);
+        for (uint32_t x = 0U; x < w; ++x) {
+            uint8_t v = rgb565_to_gray(src[(x * RENODE_QVGA_W) / w]);
+            if (v >= min_luma) {
+                hits++;
+                if (v > best_val) {
+                    best_val = v;
+                    best_x   = (uint16_t)x;
+                    best_y   = (uint16_t)y;
+                }
+            }
+        }
+    }
+
+    uint32_t cyc_end = dwt_cycles();
+    out_peak->pixels = hits;
+    if (hits > 0U && best_val >= min_luma) {
+        out_peak->found    = 1U;
+        out_peak->peak_x   = best_x;
+        out_peak->peak_y   = best_y;
+        out_peak->peak_val = best_val;
+        out_peak->cx       = (float)best_x;
+        out_peak->cy       = (float)best_y;
+    }
+
+    if (out_stats != NULL) {
+        out_stats->w               = w;
+        out_stats->h               = h;
+        out_stats->strip_lines     = strip_lines;
+        out_stats->strip_ram_bytes = w * bpp * strip_lines * 2U;
+        out_stats->total_us        = dwt_cycles_to_us(cyc_end - cyc_start, board_sysclk_hz());
+        out_stats->post_frame_us   = 0U;
+        out_stats->overruns        = 0U;
+        out_stats->labels_overflow = 0U;
+    }
+    s_last_seq++;
+    return CSI_OK;
 }

@@ -202,7 +202,7 @@ MEM_SECTION_ITCM int imlib_get_regression(
         memset(out_line, 0, sizeof(*out_line));
     }
     if (img == NULL || img->data == NULL || out_line == NULL ||
-        thresholds == NULL || num_thresholds == 0U || num_thresholds > IMLIB_MAX_THRESHOLDS) {
+        thresholds == NULL || num_thresholds == 0U || num_thresholds > IMLIB_DIRECT_MAX_THRESH) {
         return IMLIB_ERR_INVALID;
     }
     if (img->pixfmt != PIXFORMAT_GRAYSCALE && img->pixfmt != PIXFORMAT_RGB565) {
@@ -319,41 +319,61 @@ MEM_SECTION_ITCM int imlib_get_regression(
     const int32_t y_lo = (int32_t)r.y;
     const int32_t y_hi = (int32_t)(y_end - 1U);
 
+    float dir_x = 1.0f;
+    float dir_y = 0.0f;
     if (var_x >= var_y) {
         float slope = (var_x > 1e-6f) ? (cov / var_x) : 0.0f;
+        dir_x = 1.0f;
+        dir_y = slope;
         x1 = x_lo;
         x2 = x_hi;
         y1 = clamp_i32((int32_t)(my + slope * ((float)x1 - mx)), y_lo, y_hi);
         y2 = clamp_i32((int32_t)(my + slope * ((float)x2 - mx)), y_lo, y_hi);
     } else {
         float inv_slope = (var_y > 1e-6f) ? (cov / var_y) : 0.0f;
+        dir_x = inv_slope;
+        dir_y = 1.0f;
         y1 = y_lo;
         y2 = y_hi;
         x1 = clamp_i32((int32_t)(mx + inv_slope * ((float)y1 - my)), x_lo, x_hi);
         x2 = clamp_i32((int32_t)(mx + inv_slope * ((float)y2 - my)), x_lo, x_hi);
     }
 
-    float dx = (float)(x2 - x1);
-    float dy = (float)(y2 - y1);
-    float angle_deg = atan2f(dy, dx) * (180.0f / 3.14159265f);
+    float angle_deg = atan2f(dir_y, dir_x) * (180.0f / 3.14159265f);
     if (angle_deg < 0.0f) { angle_deg += 180.0f; }
     if (angle_deg >= 180.0f) { angle_deg -= 180.0f; }
+    /* Keep angle_deg in [-0.5, 179.5) so theta and signed rho share the exact same
+     * orientation across the 0/180 degree wrap boundary (no sign flip on tiny negative slope!). */
+    if (angle_deg >= 179.5f) { angle_deg -= 180.0f; }
 
     float rad = angle_deg * (3.14159265f / 180.0f);
-    float rho = mx * cosf(rad) + my * sinf(rad);
+    /* Signed perpendicular (normal) distance from origin to the fitted line:
+     *   tangent = (cos(rad), sin(rad)), normal = (-sin(rad), cos(rad)) */
+    float rho = my * cosf(rad) - mx * sinf(rad);
 
-    float denom = var_x * var_y;
-    float r2    = (denom > 1e-6f) ? ((cov * cov) / denom) : 1.0f;
-    if (r2 > 1.0f) { r2 = 1.0f; }
-    if (r2 < 0.0f) { r2 = 0.0f; }
+    /* Rotation-invariant PCA linearity (anisotropy):
+     *   L = (lambda1 - lambda2) / (lambda1 + lambda2)
+     *     = sqrt((var_x - var_y)^2 + 4 * cov^2) / (var_x + var_y)
+     * Unlike Pearson r^2 = cov^2/(var_x*var_y), this remains ~1.0 on perfectly
+     * vertical or horizontal straight tracks (cov == 0) while still yielding
+     * 0.0 on isotropic squares/circles/noise. */
+    float trace = var_x + var_y;
+    float diff  = var_x - var_y;
+    float lin   = (trace > 1e-6f) ? (sqrtf(diff * diff + 4.0f * cov * cov) / trace) : 1.0f;
+    if (lin > 1.0f) { lin = 1.0f; }
+    if (lin < 0.0f) { lin = 0.0f; }
+
+    int32_t theta_i = (int32_t)(angle_deg >= 0.0f ? (angle_deg + 0.5f) : (angle_deg - 0.5f));
+    if (theta_i < 0) { theta_i += 180; }
+    if (theta_i >= 180) { theta_i -= 180; }
 
     out_line->x1        = (uint16_t)x1;
     out_line->y1        = (uint16_t)y1;
     out_line->x2        = (uint16_t)x2;
     out_line->y2        = (uint16_t)y2;
-    out_line->theta     = (uint16_t)(angle_deg + 0.5f);
-    out_line->rho       = (int16_t)rho;
-    out_line->magnitude = (uint16_t)(r2 * 100.0f + 0.5f);
+    out_line->theta     = (uint16_t)theta_i;
+    out_line->rho       = (int16_t)(rho >= 0.0f ? (rho + 0.5f) : (rho - 0.5f));
+    out_line->magnitude = (uint16_t)(lin * 100.0f + 0.5f);
     out_line->pixels    = count;
     return IMLIB_OK;
 }

@@ -1,11 +1,14 @@
 #include "minorcv_proto.h"
 #include "board.h"
+#include "jpeg.h"
+#include "mem_layout.h"
 #include "py_image.h"
 
 #include "py/obj.h"
 #include "py/runtime.h"
 
 #define PY_PROTO_CMD_IMAGE_FRAME    (0x20U)
+#define PY_PROTO_CMD_JPEG_FRAME     (0x21U)
 
 /* ============================================================================
  * Built-in `proto` Python Module
@@ -18,7 +21,7 @@
  *   - proto.crc16(buf) -> int (CRC-16/CCITT-FALSE)
  * ============================================================================ */
 
-#define PY_PROTO_MAX_BLOBS  (12U)
+#define PY_PROTO_MAX_BLOBS  (16U)
 
 static uint8_t extract_blob_list(mp_obj_t list_obj, imlib_blob_t *out_blobs) {
     size_t len = 0;
@@ -213,6 +216,9 @@ static mp_obj_t py_proto_send_image(size_t n_args, const mp_obj_t *pos_args, mp_
     uint32_t scale = (args[ARG_scale].u_int >= 2) ? (uint32_t)args[ARG_scale].u_int : 1U;
     uint32_t out_w = img->w / scale;
     uint32_t out_h = img->h / scale;
+    if (out_w == 0U || out_h == 0U) {
+        mp_raise_ValueError(MP_ERROR_TEXT("scale exceeds image dimensions"));
+    }
     uint32_t bpp   = (img->pixfmt == PIXFORMAT_RGB565) ? 2U : 1U;
     uint32_t payload_bytes = out_w * out_h * bpp;
     if (scale > 1U && (out_w * bpp) > 640U) {
@@ -264,6 +270,106 @@ static mp_obj_t py_proto_send_image(size_t n_args, const mp_obj_t *pos_args, mp_
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(py_proto_send_image_obj, 1, py_proto_send_image);
 
+/* proto.encode_jpeg(img, quality=75, scale=1) -> bytes
+ * Encodes into the 112 KB .axi_reserved buffer (zero .fb_memory / heap impact). */
+static mp_obj_t py_proto_encode_jpeg(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
+    enum { ARG_img, ARG_quality, ARG_scale };
+    static const mp_arg_t allowed_args[] = {
+        { MP_QSTR_img,     MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = mp_const_none } },
+        { MP_QSTR_quality, MP_ARG_INT,                   { .u_int = 75 } },
+        { MP_QSTR_scale,   MP_ARG_INT,                   { .u_int = 1 } },
+    };
+    mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
+    mp_arg_parse_all(n_args, pos_args, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args);
+
+    const image_t *img = py_image_get_c(args[ARG_img].u_obj);
+    if (img == NULL || img->data == NULL) {
+        mp_raise_TypeError(MP_ERROR_TEXT("expected Image object"));
+    }
+
+    uint8_t *jbuf = (uint8_t *)__axi_reserved_start__;
+    size_t   jcap = mem_span(__axi_reserved_start__, __axi_reserved_end__);
+    size_t   jlen = 0U;
+    mp_int_t sc_i = args[ARG_scale].u_int;
+    if (sc_i != 1 && sc_i != 2) {
+        mp_raise_ValueError(MP_ERROR_TEXT("JPEG scale must be 1 or 2"));
+    }
+    uint8_t  qual = (uint8_t)((args[ARG_quality].u_int < 1) ? 1 : (args[ARG_quality].u_int > 95 ? 95 : args[ARG_quality].u_int));
+    uint8_t  sc   = (uint8_t)sc_i;
+
+    int rc = imlib_jpeg_encode(img, jbuf, jcap, qual, sc, &jlen);
+    if (rc != IMLIB_JPEG_OK) {
+        mp_raise_ValueError(MP_ERROR_TEXT("JPEG encode failed"));
+    }
+    return mp_obj_new_bytes(jbuf, jlen);
+}
+static MP_DEFINE_CONST_FUN_OBJ_KW(py_proto_encode_jpeg_obj, 1, py_proto_encode_jpeg);
+
+/* proto.send_jpeg(img, quality=75, scale=1) -> int (bytes sent)
+ * Header (13 B): [AA, 55, 21, w_lo, w_hi, h_lo, h_hi, quality, 0, len0..len3] */
+static mp_obj_t py_proto_send_jpeg(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
+    enum { ARG_img, ARG_quality, ARG_scale };
+    static const mp_arg_t allowed_args[] = {
+        { MP_QSTR_img,     MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = mp_const_none } },
+        { MP_QSTR_quality, MP_ARG_INT,                   { .u_int = 75 } },
+        { MP_QSTR_scale,   MP_ARG_INT,                   { .u_int = 1 } },
+    };
+    mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
+    mp_arg_parse_all(n_args, pos_args, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args);
+
+    const image_t *img = py_image_get_c(args[ARG_img].u_obj);
+    if (img == NULL || img->data == NULL) {
+        mp_raise_TypeError(MP_ERROR_TEXT("expected Image object"));
+    }
+
+    uint8_t *jbuf = (uint8_t *)__axi_reserved_start__;
+    size_t   jcap = mem_span(__axi_reserved_start__, __axi_reserved_end__);
+    size_t   jlen = 0U;
+    mp_int_t sc_i = args[ARG_scale].u_int;
+    if (sc_i != 1 && sc_i != 2) {
+        mp_raise_ValueError(MP_ERROR_TEXT("JPEG scale must be 1 or 2"));
+    }
+    uint8_t  qual = (uint8_t)((args[ARG_quality].u_int < 1) ? 1 : (args[ARG_quality].u_int > 95 ? 95 : args[ARG_quality].u_int));
+    uint8_t  sc   = (uint8_t)sc_i;
+
+    int rc = imlib_jpeg_encode(img, jbuf, jcap, qual, sc, &jlen);
+    if (rc != IMLIB_JPEG_OK) {
+        mp_raise_ValueError(MP_ERROR_TEXT("JPEG encode failed"));
+    }
+
+    uint32_t out_w = img->w / sc;
+    uint32_t out_h = img->h / sc;
+    uint32_t plen  = (uint32_t)jlen;
+
+    uint8_t hdr[13] = {
+        0xAAU, 0x55U, PY_PROTO_CMD_JPEG_FRAME,
+        (uint8_t)(out_w & 0xFFU), (uint8_t)(out_w >> 8),
+        (uint8_t)(out_h & 0xFFU), (uint8_t)(out_h >> 8),
+        qual, 0U,
+        (uint8_t)(plen & 0xFFU),
+        (uint8_t)((plen >> 8) & 0xFFU),
+        (uint8_t)((plen >> 16) & 0xFFU),
+        (uint8_t)((plen >> 24) & 0xFFU),
+    };
+
+    uint16_t crc = crc16_update(0xFFFFU, hdr, sizeof(hdr));
+    crc = crc16_update(crc, jbuf, jlen);
+    uint8_t tail[2] = { (uint8_t)(crc & 0xFFU), (uint8_t)(crc >> 8) };
+
+    board_uart_write_raw(hdr, sizeof(hdr));
+    board_uart_write_raw(jbuf, jlen);
+    board_uart_write_raw(tail, 2U);
+    return mp_obj_new_int_from_uint(sizeof(hdr) + jlen + 2U);
+}
+static MP_DEFINE_CONST_FUN_OBJ_KW(py_proto_send_jpeg_obj, 1, py_proto_send_jpeg);
+
+/* proto.poll_rx() -> int (0..255 byte from active USB/UART console, or -1 if empty)
+ * Enables zero-overhead non-blocking stream control & clean Ctrl-C exit. */
+static mp_obj_t py_proto_poll_rx(void) {
+    return mp_obj_new_int(board_uart_try_getc());
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(py_proto_poll_rx_obj, py_proto_poll_rx);
+
 static const mp_rom_map_elem_t proto_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__),        MP_ROM_QSTR(MP_QSTR_proto) },
     { MP_ROM_QSTR(MP_QSTR_pack_blobs),      MP_ROM_PTR(&py_proto_pack_blobs_obj) },
@@ -271,11 +377,15 @@ static const mp_rom_map_elem_t proto_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_pack_line),       MP_ROM_PTR(&py_proto_pack_line_obj) },
     { MP_ROM_QSTR(MP_QSTR_send_line),       MP_ROM_PTR(&py_proto_send_line_obj) },
     { MP_ROM_QSTR(MP_QSTR_send_image),      MP_ROM_PTR(&py_proto_send_image_obj) },
+    { MP_ROM_QSTR(MP_QSTR_encode_jpeg),     MP_ROM_PTR(&py_proto_encode_jpeg_obj) },
+    { MP_ROM_QSTR(MP_QSTR_send_jpeg),       MP_ROM_PTR(&py_proto_send_jpeg_obj) },
+    { MP_ROM_QSTR(MP_QSTR_poll_rx),         MP_ROM_PTR(&py_proto_poll_rx_obj) },
     { MP_ROM_QSTR(MP_QSTR_crc16),           MP_ROM_PTR(&py_proto_crc16_obj) },
     { MP_ROM_QSTR(MP_QSTR_CMD_HEARTBEAT),   MP_ROM_INT(PROTO_CMD_HEARTBEAT) },
     { MP_ROM_QSTR(MP_QSTR_CMD_BLOB_REPORT), MP_ROM_INT(PROTO_CMD_BLOB_REPORT) },
     { MP_ROM_QSTR(MP_QSTR_CMD_LINE_REPORT), MP_ROM_INT(PROTO_CMD_LINE_REPORT) },
     { MP_ROM_QSTR(MP_QSTR_CMD_IMAGE_FRAME), MP_ROM_INT(PY_PROTO_CMD_IMAGE_FRAME) },
+    { MP_ROM_QSTR(MP_QSTR_CMD_JPEG_FRAME),  MP_ROM_INT(PY_PROTO_CMD_JPEG_FRAME) },
 };
 static MP_DEFINE_CONST_DICT(proto_module_globals, proto_module_globals_table);
 

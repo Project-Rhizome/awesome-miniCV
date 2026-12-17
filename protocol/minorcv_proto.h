@@ -28,7 +28,7 @@
 #define PROTO_CRC_SIZE              (2U)  /* CRC16(2)                         */
 #define PROTO_OVERHEAD_SIZE         (PROTO_HEADER_SIZE + PROTO_CRC_SIZE)
 
-#define PROTO_MAX_PAYLOAD_SIZE      (240U)
+#define PROTO_MAX_PAYLOAD_SIZE      (297U) /* 9 + 16 * 18 = full 16-blob report */
 #define PROTO_MAX_FRAME_SIZE        (PROTO_OVERHEAD_SIZE + PROTO_MAX_PAYLOAD_SIZE)
 
 #define PROTO_CMD_HEARTBEAT         (0x01U)

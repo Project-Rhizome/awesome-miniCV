@@ -236,7 +236,9 @@ MEM_SECTION_ITCM int imlib_find_blobs_roi_ex(
     const uint32_t x_end   = (uint32_t)r.x + (uint32_t)r.w;
     const uint32_t y_begin = r.y;
     const uint32_t y_end   = (uint32_t)r.y + (uint32_t)r.h;
-    const size_t max_row_runs = ((size_t)r.w / 2U) + 2U;
+    const size_t max_row_runs = (num_thresholds > 1U)
+                              ? ((size_t)r.w + 2U)
+                              : (((size_t)r.w / 2U) + 2U);
 
     size_t used_before = fb_alloc_get_used();
     fb_alloc_reset_peak();

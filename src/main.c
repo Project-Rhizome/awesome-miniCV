@@ -1,12 +1,14 @@
 #include "board.h"
 #include "dwt_perf.h"
 #include "fb_alloc.h"
+#include "hw_io.h"
 #include "imlib.h"
 #include "imlib_dtcm.h"
 #include "lcd.h"
 #include "mem_layout.h"
 #include "mpy_runtime.h"
 #include "omv_csi.h"
+#include "storage.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -155,6 +157,25 @@ static const char k_step4_and_step5_boot_script[] =
     "assert len(hd_blobs) == 2 and st_hd['w'] == 1280 and st_hd['h'] == 720\n"
     "assert st_qvga['labels_overflow'] == 0 and st_hd['labels_overflow'] == 0\n"
     "\n"
+    "# Mode A 1280x960 must raise MemoryError cleanly without corrupting current QVGA config\n"
+    "hd960_oom = False\n"
+    "try:\n"
+    "    csi.set_framesize(csi.HD960)\n"
+    "except MemoryError:\n"
+    "    hd960_oom = True\n"
+    "assert hd960_oom\n"
+    "\n"
+    "# Mode B full MT9M114 1280x960 Grayscale (20 KB strips) & 1280x720 RGB565 Lab (40 KB strips)\n"
+    "b960 = csi.stream_find_blobs([(60, 255)], pixformat=csi.GRAYSCALE, framesize=csi.HD960, morph=image.MORPH_ERODE)\n"
+    "st_960 = csi.stream_stats()\n"
+    "print('[PY] Mode B 960p 1280x960 Gray:', len(b960), 'blobs, strip_ram =', st_960['strip_ram_bytes'], 'B')\n"
+    "assert len(b960) == 2 and st_960['w'] == 1280 and st_960['h'] == 960 and st_960['strip_ram_bytes'] == 20480 and st_960['labels_overflow'] == 0\n"
+    "\n"
+    "b720c = csi.stream_find_blobs(lab_th, pixformat=csi.RGB565, framesize=csi.HD, morph=image.MORPH_ERODE, lab=True)\n"
+    "st_720c = csi.stream_stats()\n"
+    "print('[PY] Mode B 720p 1280x720 RGB565 Lab:', len(b720c), 'blobs, strip_ram =', st_720c['strip_ram_bytes'], 'B')\n"
+    "assert len(b720c) == 2 and st_720c['w'] == 1280 and st_720c['h'] == 720 and st_720c['strip_ram_bytes'] == 40960 and st_720c['labels_overflow'] == 0\n"
+    "\n"
     "# --- Step 8 (Py): Stale Zero-Copy Image Guard & Mode B MORPH_OPEN Rejection ---\n"
     "open_rejected = False\n"
     "try:\n"
@@ -207,7 +228,109 @@ static const char k_step4_and_step5_boot_script[] =
     "print('[PY] Post-GC gc.mem_free =', gc.mem_free(), 'B')\n"
     "print('[PASS] Step6 Fused Pipeline & OpenMV Features OK')\n"
     "print('[PASS] Step7 Dual-Mode CIE Lab & Zero-FB Streaming OK')\n"
-    "print('[PASS] Step8 Py Stale-Image & Stream Guards OK')\n";
+    "print('[PASS] Step8 Py Stale-Image & Stream Guards OK')\n"
+    "\n"
+    "# --- Step 9: Stage 1 Practical MVP (storage, time, math, machine Pin/PWM/LED/WDT) ---\n"
+    "import storage, time, math, machine\n"
+    "assert abs(math.atan2(1.0, 1.0) - (math.pi / 4.0)) < 1e-4\n"
+    "assert abs(math.sqrt(2.0) - 1.4142135) < 1e-4\n"
+    "t0 = time.ticks_ms()\n"
+    "time.sleep_ms(5)\n"
+    "assert time.ticks_diff(time.ticks_ms(), t0) >= 0\n"
+    "assert time.ticks_diff(time.ticks_add(t0, 100), t0) == 100\n"
+    "assert not storage.has_main()\n"
+    "n_saved = storage.save_main('x = 42\\n')\n"
+    "assert n_saved == 7 and storage.has_main() and storage.load_main() == 'x = 42\\n'\n"
+    "storage.clear_main()\n"
+    "assert not storage.has_main()\n"
+    "assert storage.save_config('{\"l\":20}') == 8 and storage.load_config() == '{\"l\":20}'\n"
+    "storage.clear_config()\n"
+    "assert not storage.has_config()\n"
+    "p = machine.Pin('P9', machine.Pin.OUT, value=1)\n"
+    "assert p.value() == 1\n"
+    "p.off()\n"
+    "assert p.value() == 0\n"
+    "p.toggle()\n"
+    "assert p.value() == 1\n"
+    "pwm = machine.PWM('P9', freq=50, duty_us=1500)\n"
+    "pwm.duty_us(2000)\n"
+    "pwm.duty_pct(7.5)\n"
+    "pwm_conflict = False\n"
+    "try:\n"
+    "    machine.PWM('P7', freq=1000, duty_us=500)\n"
+    "except ValueError:\n"
+    "    pwm_conflict = True\n"
+    "assert pwm_conflict\n"
+    "pwm7 = machine.PWM('P7', freq=50, duty_us=1500)\n"
+    "pwm7.deinit()\n"
+    "pwm.deinit()\n"
+    "p_stale = machine.PWM('P9', freq=50, duty_us=1500)\n"
+    "p_stale.deinit()\n"
+    "p_new = machine.PWM('P9', freq=1000, duty_us=500)\n"
+    "stale_pwm_err = False\n"
+    "try:\n"
+    "    p_stale.duty_us(1000)\n"
+    "except ValueError:\n"
+    "    stale_pwm_err = True\n"
+    "assert stale_pwm_err\n"
+    "p_new.deinit()\n"
+    "neg_duty_err = False\n"
+    "try:\n"
+    "    machine.PWM('P9', freq=1000, duty_us=-1)\n"
+    "except ValueError:\n"
+    "    neg_duty_err = True\n"
+    "assert neg_duty_err\n"
+    "led = machine.LED(2)\n"
+    "led.on()\n"
+    "assert led.value() == 1\n"
+    "led.off()\n"
+    "assert led.value() == 0\n"
+    "wdt = machine.WDT(timeout=2000)\n"
+    "wdt.feed()\n"
+    "assert machine.freq() == 480000000 and machine.reset_cause() == machine.PWRON_RESET\n"
+    "csi.init()\n"
+    "csi.set_pixformat(csi.RGB565)\n"
+    "csi.set_framesize(csi.QVGA)\n"
+    "jimg = csi.snapshot()\n"
+    "jpg = proto.encode_jpeg(jimg, quality=75, scale=1)\n"
+    "assert len(jpg) > 500 and jpg[0] == 0xFF and jpg[1] == 0xD8 and jpg[-2] == 0xFF and jpg[-1] == 0xD9\n"
+    "bad_jscale = False\n"
+    "try:\n"
+    "    proto.encode_jpeg(jimg, quality=75, scale=4)\n"
+    "except ValueError:\n"
+    "    bad_jscale = True\n"
+    "assert bad_jscale\n"
+    "u3 = machine.UART(3, 115200)\n"
+    "u3.write(b'HI')\n"
+    "assert u3.read(-1) is None and u3.read(2) == b'HI'\n"
+    "u3.deinit()\n"
+    "u3_closed_err = False\n"
+    "try:\n"
+    "    u3.write(b'X')\n"
+    "except ValueError:\n"
+    "    u3_closed_err = True\n"
+    "assert u3_closed_err\n"
+    "u3_read_closed = False\n"
+    "try:\n"
+    "    u3.read(1)\n"
+    "except ValueError:\n"
+    "    u3_read_closed = True\n"
+    "assert u3_read_closed\n"
+    "csi.set_auto_exposure(False, exposure_us=2500)\n"
+    "csi.set_auto_gain(False, gain_db=0)\n"
+    "csi.set_auto_whitebal(False)\n"
+    "pk = csi.stream_find_peak(min_luma=100, framesize=csi.HD, pixformat=csi.GRAYSCALE)\n"
+    "pk_st = csi.stream_stats()\n"
+    "assert pk is not None and pk['peak'] >= 100 and pk_st['w'] == 1280 and pk_st['h'] == 720\n"
+    "pk960 = csi.stream_find_peak(min_luma=100, framesize=csi.HD960, pixformat=csi.GRAYSCALE)\n"
+    "pk960_st = csi.stream_stats()\n"
+    "assert pk960 is not None and pk960['peak'] >= 100 and pk960_st['w'] == 1280 and pk960_st['h'] == 960 and pk960_st['strip_ram_bytes'] == 20480\n"
+    "assert proto.poll_rx() == -1\n"
+    "assert min(3, 1, 2) == 1 and max(600.0, min(2400.0, 2500.0)) == 2400.0\n"
+    "assert ('v=%.2f n=%d' % (1.25, 7)) == 'v=1.25 n=7' and f'ok={2+3}' == 'ok=5'\n"
+    "assert bytearray(b'AB')[1] == 66 and list(enumerate((10, 20))) == [(0, 10), (1, 20)] and 'snapshot' in dir(csi)\n"
+    "csi.deinit()\n"
+    "print('[PASS] Step9 Stage1 MVP (Storage/Time/Math/Machine) OK')\n";
 #endif
 
 static void print_region(const char *name, const void *start, const void *end, const char *role) {
@@ -496,7 +619,7 @@ static void run_hw_live_camera_bringup(void) {
 }
 
 /* Standalone Pocket Camera Live Preview (1.8" ST7735 LCD + 1-Cycle CIE Lab Tracker).
- * Instantly exits into interactive MicroPython REPL if ANY byte arrives on USART3! */
+ * Exits into interactive MicroPython REPL on Ctrl-C (0x03) over USB CDC or USART3! */
 static void run_hw_standalone_lcd_preview(void) {
     printf("\n=== Standalone 1.8\" ST7735 LCD Live Preview (Press Ctrl-C for REPL) ===\n");
     (void)lcd_init(2U, 0); /* Portrait 128x160 (0xC0, MY|MX): 100% upright with USB at bottom! */
@@ -531,8 +654,15 @@ static void run_hw_standalone_lcd_preview(void) {
 
     for (;;) {
         /* Break into MicroPython REPL ONLY on explicit Ctrl-C (0x03), never on floating RX noise! */
-        int ch = board_uart_try_getc();
-        if (ch == 0x03) {
+        int ch;
+        int stop_preview = 0;
+        while ((ch = board_uart_try_getc()) >= 0) {
+            if (ch == 0x03) {
+                stop_preview = 1;
+                break;
+            }
+        }
+        if (stop_preview) {
             printf("\n  [PREVIEW] Ctrl-C received -> entering MicroPython REPL\n");
             break;
         }
@@ -577,21 +707,64 @@ static void run_hw_standalone_lcd_preview(void) {
 }
 #endif
 
+#if defined(TARGET_STM32H7_HW) || !MINORCV_ENABLE_SELF_TESTS
+static void run_flash_main_if_present(void) {
+    if (!storage_has_main()) {
+        return;
+    }
+
+    size_t len = 0U;
+    const char *src = storage_get_main(&len);
+    if (src == NULL || len == 0U) {
+        return;
+    }
+
+    printf("[BOOT] Flash main.py found (%lu B) - press Ctrl-C within 250ms for safe REPL\n",
+           (unsigned long)len);
+
+    /* Drain floating power-on noise bytes before listening for explicit Ctrl-C */
+    while (board_uart_try_getc() >= 0) {
+    }
+
+    uint32_t t0 = board_millis();
+    while ((uint32_t)(board_millis() - t0) < 250U) {
+        if (board_uart_try_getc() == 0x03) {
+            printf("[BOOT] Ctrl-C safe-mode -> skipping main.py, entering REPL\n");
+            return;
+        }
+        __asm__ volatile("wfi");
+    }
+
+    printf("[BOOT] Executing Flash main.py...\n");
+    int rc = mpy_runtime_exec_buf(src, len);
+    /* Always release user UART3 before entering REPL so USART3 console is never deadlocked */
+    board_user_uart_release();
+    if (rc != 0) {
+        csi_deinit();
+        hw_pwm_deinit_all();
+    }
+    printf("[BOOT] Flash main.py exited (rc=%d) -> entering REPL\n", rc);
+}
+#endif
+
 int main(void) {
     /* Touch DTCM hot sentinel so linker keeps section non-empty */
     s_dtcm_hot_sentinel[0] = 0xCAFEBABEU;
 
-    /* Initialize USART1 console */
+    /* Initialize console UART & 1 ms SysTick immediately so board_millis() is live */
     board_init();
+    board_systick_init();
 
-    /* Unbuffered stdout so every printf flushes immediately over USART1 */
+    /* Unbuffered stdout so every printf flushes immediately */
     setvbuf(stdout, NULL, _IONBF, 0);
 
     printf("\n------------------------------------------------------------\n");
     printf("minorCV Embedded Vision Firmware (%s)\n",
-           MINORCV_ENABLE_SELF_TESTS ? "Self-Test Mode" : "Application REPL Mode");
+           MINORCV_ENABLE_SELF_TESTS ? "Self-Test Mode" : "Application App Mode");
     printf("Target : %s\n", board_target_name());
-    printf("SYSCLK : %lu MHz\n", (unsigned long)(board_sysclk_hz() / 1000000UL));
+    printf("SYSCLK : %lu MHz  |  Reset: %s\n",
+           (unsigned long)(board_sysclk_hz() / 1000000UL),
+           board_reset_cause_name());
     printf("------------------------------------------------------------\n");
 
 #if MINORCV_ENABLE_SELF_TESTS
@@ -611,9 +784,14 @@ int main(void) {
     (void)run_step8_bugfix_tests();
     run_hw_live_camera_bringup();
     run_imlib_benchmarks();
-    run_hw_standalone_lcd_preview();
-    printf("\n=== OpenMV4 H7 R2 MicroPython REPL Ready (USART3 P4/P5 @ 921600) ===\n");
-    mpy_runtime_init();
+    if (storage_has_main()) {
+        mpy_runtime_init();
+        run_flash_main_if_present();
+    } else {
+        run_hw_standalone_lcd_preview();
+        printf("\n=== OpenMV4 H7 R2 MicroPython REPL Ready (USART3 P4/P5 @ 921600) ===\n");
+        mpy_runtime_init();
+    }
 #else
     /* Step 2: Asynchronous Virtual CSI capture pipeline test (5 frames) */
     (void)run_step2_virtual_csi_test();
@@ -640,18 +818,22 @@ int main(void) {
     }
 #endif
 #else
-    /* Clean application mode: boot directly into MicroPython VM + REPL */
-    board_systick_init();
+    /* Clean application mode: fast boot (<100 ms) into Flash main.py or REPL */
+    dwt_init();
     mpy_runtime_init();
+    run_flash_main_if_present();
 #endif
 
-    /* Enter interactive MicroPython REPL over USART1 */
-    mpy_runtime_repl();
-
-    mpy_runtime_deinit();
-
-    while (1) {
-        __asm__ volatile("wfi");
+    /* Enter interactive MicroPython REPL; handle Ctrl-D soft-reboot cleanly
+     * so stray Ctrl-D can NEVER leave the MCU stranded in a dead WFI loop! */
+    for (;;) {
+        mpy_runtime_repl();
+        printf("\nMPY: soft reboot\n");
+        csi_deinit();
+        hw_pwm_deinit_all();
+        board_user_uart_release();
+        mpy_runtime_deinit();
+        mpy_runtime_init();
     }
     return 0;
 }

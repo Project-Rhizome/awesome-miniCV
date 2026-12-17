@@ -133,6 +133,7 @@ Default_Handler:
     WEAK_IRQ DMA1_Stream0_IRQHandler
     WEAK_IRQ DMA2_Stream1_IRQHandler
     WEAK_IRQ DCMI_IRQHandler
+    WEAK_IRQ OTG_FS_IRQHandler
 
 /* ----------------------------------------------------------------------------
  * STM32H743 Vector Table (placed at 0x08000000)
@@ -171,7 +172,11 @@ g_pfnVectors:
     .word Default_Handler
     .endr
     .word DCMI_IRQHandler           /* IRQ 78: DCMI Frame / VSYNC / Overrun       */
-    .rept 71
+    .rept 22
+    .word Default_Handler
+    .endr
+    .word OTG_FS_IRQHandler         /* IRQ 101: USB2 OTG FS Global Interrupt      */
+    .rept 48
     .word Default_Handler
     .endr
 

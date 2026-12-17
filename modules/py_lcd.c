@@ -24,7 +24,9 @@ static mp_obj_t py_lcd_init(size_t n_args, const mp_obj_t *pos_args, mp_map_t *k
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(n_args, pos_args, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args);
 
-    (void)lcd_init((uint8_t)(args[ARG_rotation].u_int & 3), args[ARG_bgr].u_bool ? 1 : 0);
+    if (lcd_init((uint8_t)(args[ARG_rotation].u_int & 3), args[ARG_bgr].u_bool ? 1 : 0) != LCD_OK) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("LCD SPI2 init failed"));
+    }
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(py_lcd_init_obj, 0, py_lcd_init);

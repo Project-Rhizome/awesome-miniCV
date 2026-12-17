@@ -5,6 +5,7 @@
 #include "minorcv_proto.h"
 #include "omv_csi.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -475,6 +476,186 @@ static int test_8d_dma2d_cache_span_math(void) {
     return 1;
 }
 
+static int test_8e_sobel_simd_bit_exact(void) {
+    /* Exhaustive pseudo-random bit-exactness check comparing SIMD imlib_sobel_edges()
+     * against a pure scalar 3x3 Sobel reference for Grayscale & RGB565 (odd width 37!). */
+    const uint32_t w = 37U;
+    const uint32_t h = 19U;
+    size_t used_before = fb_alloc_get_used();
+    if (fb_alloc_mark() != 0) {
+        printf("  [FAIL 8E] fb_alloc_mark failed\n");
+        return 0;
+    }
+
+    uint8_t  *g_src = (uint8_t  *)fb_alloc(w * h);
+    uint8_t  *g_tst = (uint8_t  *)fb_alloc(w * h);
+    uint16_t *r_src = (uint16_t *)fb_alloc(w * h * sizeof(uint16_t));
+    uint16_t *r_tst = (uint16_t *)fb_alloc(w * h * sizeof(uint16_t));
+    uint8_t  *r_lum = (uint8_t  *)fb_alloc(w * h);
+    if (!g_src || !g_tst || !r_src || !r_tst || !r_lum) {
+        fb_alloc_free_till_mark();
+        printf("  [FAIL 8E] fb_alloc failed\n");
+        return 0;
+    }
+
+    uint32_t rng = 0x13579BDFUL;
+    for (uint32_t i = 0U; i < w * h; ++i) {
+        rng = rng * 1664525UL + 1013904223UL;
+        g_src[i] = (uint8_t)(rng >> 24);
+        rng = rng * 1664525UL + 1013904223UL;
+        uint16_t px = (uint16_t)(rng >> 16);
+        r_src[i] = px;
+        r_lum[i] = imlib_rgb565_to_luma(px);
+    }
+
+    static const uint8_t k_thrs[4] = { 0U, 1U, 80U, 255U };
+    int ok = 1;
+    for (size_t ti = 0U; ti < 4U && ok; ++ti) {
+        uint8_t thr = k_thrs[ti];
+        memcpy(g_tst, g_src, w * h);
+        image_t gimg = { .w = w, .h = h, .pixfmt = PIXFORMAT_GRAYSCALE, .size = w * h, .data = g_tst };
+        if (imlib_sobel_edges(&gimg, thr, NULL) != IMLIB_OK) { ok = 0; break; }
+
+        memcpy(r_tst, r_src, w * h * sizeof(uint16_t));
+        image_t rimg = { .w = w, .h = h, .pixfmt = PIXFORMAT_RGB565, .size = w * h * 2U, .data = (uint8_t *)r_tst };
+        if (imlib_sobel_edges(&rimg, thr, NULL) != IMLIB_OK) { ok = 0; break; }
+
+        for (uint32_t y = 0U; y < h && ok; ++y) {
+            for (uint32_t x = 0U; x < w; ++x) {
+                uint8_t  exp_g = 0U;
+                uint16_t exp_r = 0U;
+                if (x > 0U && x + 1U < w && y > 0U && y + 1U < h) {
+                    int32_t gx = -(int32_t)g_src[(y - 1U) * w + (x - 1U)] + (int32_t)g_src[(y - 1U) * w + (x + 1U)]
+                                 - 2 * (int32_t)g_src[y * w + (x - 1U)]   + 2 * (int32_t)g_src[y * w + (x + 1U)]
+                                 - (int32_t)g_src[(y + 1U) * w + (x - 1U)] + (int32_t)g_src[(y + 1U) * w + (x + 1U)];
+                    int32_t gy = -(int32_t)g_src[(y - 1U) * w + (x - 1U)] - 2 * (int32_t)g_src[(y - 1U) * w + x] - (int32_t)g_src[(y - 1U) * w + (x + 1U)]
+                                 + (int32_t)g_src[(y + 1U) * w + (x - 1U)] + 2 * (int32_t)g_src[(y + 1U) * w + x] + (int32_t)g_src[(y + 1U) * w + (x + 1U)];
+                    uint32_t mag = (uint32_t)((gx < 0 ? -gx : gx) + (gy < 0 ? -gy : gy));
+                    exp_g = (mag >= (uint32_t)thr) ? 0xFFU : 0x00U;
+
+                    int32_t rgx = -(int32_t)r_lum[(y - 1U) * w + (x - 1U)] + (int32_t)r_lum[(y - 1U) * w + (x + 1U)]
+                                  - 2 * (int32_t)r_lum[y * w + (x - 1U)]   + 2 * (int32_t)r_lum[y * w + (x + 1U)]
+                                  - (int32_t)r_lum[(y + 1U) * w + (x - 1U)] + (int32_t)r_lum[(y + 1U) * w + (x + 1U)];
+                    int32_t rgy = -(int32_t)r_lum[(y - 1U) * w + (x - 1U)] - 2 * (int32_t)r_lum[(y - 1U) * w + x] - (int32_t)r_lum[(y - 1U) * w + (x + 1U)]
+                                  + (int32_t)r_lum[(y + 1U) * w + (x - 1U)] + 2 * (int32_t)r_lum[(y + 1U) * w + x] + (int32_t)r_lum[(y + 1U) * w + (x + 1U)];
+                    uint32_t rmag = (uint32_t)((rgx < 0 ? -rgx : rgx) + (rgy < 0 ? -rgy : rgy));
+                    exp_r = (rmag >= (uint32_t)thr) ? 0xFFFFU : 0x0000U;
+                }
+                if (g_tst[y * w + x] != exp_g || r_tst[y * w + x] != exp_r) {
+                    printf("  [FAIL 8E] Sobel mismatch thr=%u at (%lu,%lu): g=%u(exp %u) r=0x%04X(exp 0x%04X)\n",
+                           (unsigned)thr, (unsigned long)x, (unsigned long)y,
+                           (unsigned)g_tst[y * w + x], (unsigned)exp_g,
+                           (unsigned)r_tst[y * w + x], (unsigned)exp_r);
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+    }
+
+    fb_alloc_free_till_mark();
+    if (ok && fb_alloc_get_used() == used_before) {
+        printf("  [8E] SIMD 16-bit Sobel bit-exact parity (Gray & RGB565, thr=0/1/80/255): OK\n");
+        return 1;
+    }
+    return 0;
+}
+
+static int test_8f_audit_regressions(void) {
+    size_t used_before = fb_alloc_get_used();
+    if (fb_alloc_mark() != 0) {
+        printf("  [FAIL 8F] fb_alloc_mark failed\n");
+        return 0;
+    }
+
+    /* 1. Multi-threshold alternating pixels (1,2,1,2...) must NOT drop right-half runs */
+    const uint32_t w = 32U, h = 4U;
+    uint8_t *alt = (uint8_t *)fb_alloc0(w * h);
+    if (alt == NULL) {
+        fb_alloc_free_till_mark();
+        return 0;
+    }
+    for (uint32_t x = 0U; x < 24U; ++x) {
+        alt[0U * w + x] = (x & 1U) ? 200U : 100U;
+    }
+    /* Place a 4x2 target blob of class 1 on the far right (x=26..29, y=0..1) */
+    for (uint32_t y = 0U; y < 2U; ++y) {
+        for (uint32_t x = 26U; x < 30U; ++x) {
+            alt[y * w + x] = 100U;
+        }
+    }
+    image_t aimg = { .w = w, .h = h, .pixfmt = PIXFORMAT_GRAYSCALE, .size = w * h, .data = alt };
+    const imlib_threshold_t ath[2] = {
+        IMLIB_THRESH_GRAY(90U, 110U),
+        IMLIB_THRESH_GRAY(190U, 210U),
+    };
+    imlib_blob_t blobs[16];
+    size_t cnt1 = 0U, cnt2 = 0U, cnt3 = 0U;
+    const imlib_pipeline_cfg_t cfg = {
+        .lens_k1 = 0.0f, .denoise_3x3 = 0U, .morph_op = IMLIB_MORPH_NONE,
+        .min_pixels = 8U, .min_area = 8U, .color_space = IMLIB_CS_RGB,
+    };
+    int rc1 = imlib_find_blobs(&aimg, ath, 2U, 8U, 8U, blobs, 16U, &cnt1, NULL);
+    int ok1 = (rc1 == IMLIB_OK && cnt1 == 1U && blobs[0].x == 26U && blobs[0].w == 4U && blobs[0].pixels == 8U);
+
+    int rc2 = imlib_fused_find_blobs(&aimg, ath, 2U, NULL, &cfg, blobs, 16U, &cnt2, NULL);
+    int ok2 = (rc2 == IMLIB_OK && cnt2 == 1U && blobs[0].x == 26U && blobs[0].w == 4U && blobs[0].pixels == 8U);
+
+    imlib_stream_ctx_t sctx;
+    int rc3 = imlib_stream_begin(&sctx, w, h, PIXFORMAT_GRAYSCALE, ath, 2U, IMLIB_CS_RGB, IMLIB_MORPH_NONE, 8U, 8U);
+    if (rc3 == IMLIB_OK) {
+        for (uint32_t y = 0U; y < h; ++y) { imlib_stream_feed_row(&sctx, &alt[y * w], y); }
+        rc3 = imlib_stream_finish(&sctx, blobs, 16U, &cnt3, NULL);
+    }
+    int ok3 = (rc3 == IMLIB_OK && cnt3 == 1U && blobs[0].x == 26U && blobs[0].w == 4U && blobs[0].pixels == 8U);
+
+    /* 2. NaN lens_k1 & unsupported denoise+morph cleanly rejected */
+    imlib_pipeline_cfg_t bad_k1 = cfg;
+    bad_k1.lens_k1 = NAN;
+    int rc_nan = imlib_fused_find_blobs(&aimg, ath, 2U, NULL, &bad_k1, blobs, 16U, &cnt1, NULL);
+    imlib_pipeline_cfg_t bad_dm = cfg;
+    bad_dm.denoise_3x3 = 1U;
+    bad_dm.morph_op = IMLIB_MORPH_ERODE;
+    int rc_dm = imlib_fused_find_blobs(&aimg, ath, 2U, NULL, &bad_dm, blobs, 16U, &cnt1, NULL);
+
+    /* 3. imlib_get_regression: horizontal line y=10, x=100..200 -> theta=0, rho=10; >8 thresh rejected */
+    uint8_t *lbuf = (uint8_t *)fb_alloc0(240U * 24U);
+    int ok_reg = 0;
+    if (lbuf != NULL) {
+        for (uint32_t x = 100U; x <= 200U; ++x) { lbuf[10U * 240U + x] = 255U; }
+        image_t limg = { .w = 240U, .h = 24U, .pixfmt = PIXFORMAT_GRAYSCALE, .size = 240U * 24U, .data = lbuf };
+        const imlib_threshold_t lth[9] = {
+            IMLIB_THRESH_GRAY(200U, 255U), IMLIB_THRESH_GRAY(1U, 2U), IMLIB_THRESH_GRAY(1U, 2U),
+            IMLIB_THRESH_GRAY(1U, 2U),     IMLIB_THRESH_GRAY(1U, 2U), IMLIB_THRESH_GRAY(1U, 2U),
+            IMLIB_THRESH_GRAY(1U, 2U),     IMLIB_THRESH_GRAY(1U, 2U), IMLIB_THRESH_GRAY(1U, 2U),
+        };
+        imlib_line_t ln, ln_bad;
+        int r_ok  = imlib_get_regression(&limg, lth, 1U, NULL, &ln);
+        int r_too = imlib_get_regression(&limg, lth, 9U, NULL, &ln_bad);
+        ok_reg = (r_ok == IMLIB_OK && ln.theta == 0U && ln.rho == 10 && ln.magnitude >= 95U &&
+                  r_too == IMLIB_ERR_INVALID);
+    }
+
+    /* 4. Full 16-blob protocol packing capacity (304 B) */
+    imlib_blob_t b16[16];
+    memset(b16, 0, sizeof(b16));
+    uint8_t pbuf[PROTO_MAX_FRAME_SIZE];
+    int p16_len = proto_pack_blobs(7U, 320U, 240U, b16, 16U, pbuf, sizeof(pbuf));
+    int ok_p16 = (p16_len == 304);
+
+    fb_alloc_free_till_mark();
+    int ok = ok1 && ok2 && ok3 && (rc_nan == IMLIB_ERR_INVALID) && (rc_dm == IMLIB_ERR_UNSUPPORTED) &&
+             ok_reg && ok_p16 && (fb_alloc_get_used() == used_before);
+    if (!ok) {
+        printf("  [FAIL 8F] ok=(%d,%d,%d) nan=%d dm=%d reg=%d p16=%d leak=%lu\n",
+               ok1, ok2, ok3, rc_nan, rc_dm, ok_reg, p16_len,
+               (unsigned long)(fb_alloc_get_used() - used_before));
+        return 0;
+    }
+    printf("  [8F] Audit regressions (multi-class RLE, NaN k1, regression rho, 16-blob proto): OK\n");
+    return 1;
+}
+
 int run_step8_bugfix_tests(void) {
     printf("\n=== Step8 Bugfix & Edge-Case Verification Suite (C-Level) ===\n");
     int ok = 1;
@@ -482,6 +663,8 @@ int run_step8_bugfix_tests(void) {
     ok &= test_8b_mode_b_morph_rejection();
     ok &= test_8c_label_overflow_telemetry();
     ok &= test_8d_dma2d_cache_span_math();
+    ok &= test_8e_sobel_simd_bit_exact();
+    ok &= test_8f_audit_regressions();
 
     if (ok) {
         printf("\n[PASS] Step8 C Bugfix & Stress Tests OK\n");

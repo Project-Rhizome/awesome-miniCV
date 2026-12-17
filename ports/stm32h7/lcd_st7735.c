@@ -272,7 +272,11 @@ int lcd_init(uint8_t rotation, int bgr) {
            (unsigned long)s_lcd_w, (unsigned long)s_lcd_h,
            s_spi_fault ? "FAULT" : "OK",
            (unsigned long)SPI2->SR, (unsigned long)SPI2->CFG1, (unsigned long)SPI2->CFG2);
-    return s_spi_fault ? LCD_ERR_INVALID : LCD_OK;
+    if (s_spi_fault) {
+        s_lcd_inited = 0U;
+        return LCD_ERR_INVALID;
+    }
+    return LCD_OK;
 }
 
 void lcd_deinit(void) {
@@ -284,6 +288,8 @@ void lcd_deinit(void) {
 }
 
 void lcd_set_backlight(int on) {
+    RCC->AHB4ENR |= RCC_AHB4ENR_GPIOAEN;
+    (void)RCC->AHB4ENR;
     lcd_gpio_out(GPIOA, 5U, on ? 1 : 0);
 }
 
@@ -317,7 +323,8 @@ void lcd_fill(uint16_t rgb565) {
 }
 
 int lcd_display_image(const image_t *img) {
-    if (!s_lcd_inited || img == NULL || img->data == NULL || img->w == 0U || img->h == 0U) {
+    if (!s_lcd_inited || img == NULL || img->data == NULL || img->w == 0U || img->h == 0U ||
+        (img->pixfmt != PIXFORMAT_RGB565 && img->pixfmt != PIXFORMAT_GRAYSCALE)) {
         return LCD_ERR_INVALID;
     }
 

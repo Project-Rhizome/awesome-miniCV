@@ -18,6 +18,9 @@
 #define AHB3PERIPH_BASE     (0x52000000UL)
 #define AHB4PERIPH_BASE     (0x58020000UL)
 
+#define TIM2_BASE           (APB1PERIPH_BASE + 0x0000UL) /* 0x40000000 */
+#define TIM4_BASE           (APB1PERIPH_BASE + 0x0800UL) /* 0x40000800 */
+#define TIM12_BASE          (APB1PERIPH_BASE + 0x1800UL) /* 0x40001800 */
 #define SPI2_BASE           (APB1PERIPH_BASE + 0x3800UL) /* 0x40003800 */
 #define USART3_BASE         (APB1PERIPH_BASE + 0x4800UL) /* 0x40004800 */
 #define I2C1_BASE           (APB1PERIPH_BASE + 0x5400UL) /* 0x40005400 */
@@ -31,6 +34,7 @@
 #define FLASH_R_BASE        (AHB3PERIPH_BASE + 0x2000UL) /* 0x52002000 */
 #define JPEG_BASE           (AHB3PERIPH_BASE + 0x3000UL) /* 0x52003000 */
 #define SYSCFG_BASE         (0x58000400UL)
+#define IWDG1_BASE          (0x58004800UL)
 #define GPIOA_BASE          (AHB4PERIPH_BASE + 0x0000UL) /* 0x58020000 */
 #define GPIOB_BASE          (AHB4PERIPH_BASE + 0x0400UL) /* 0x58020400 */
 #define GPIOC_BASE          (AHB4PERIPH_BASE + 0x0800UL) /* 0x58020800 */
@@ -40,17 +44,49 @@
 #define PWR_BASE            (AHB4PERIPH_BASE + 0x4800UL) /* 0x58024800 */
 
 /* ----------------------------------------------------------------------------
- * FLASH Interface Registers (0x52002000)
+ * FLASH Interface Registers (0x52002000, Bank 1 @ +0x000, Bank 2 @ +0x100)
  * ---------------------------------------------------------------------------- */
 typedef struct {
-    __IO uint32_t ACR;      /* 0x00: Access Control Register */
+    __IO uint32_t ACR;              /* 0x000: Access Control Register */
+    __IO uint32_t KEYR1;            /* 0x004: Bank 1 Key Register */
+    __IO uint32_t OPTKEYR;          /* 0x008: Option Key Register */
+    __IO uint32_t CR1;              /* 0x00C: Bank 1 Control Register */
+    __IO uint32_t SR1;              /* 0x010: Bank 1 Status Register */
+    __IO uint32_t CCR1;             /* 0x014: Bank 1 Clear Control Register */
+    uint32_t      RESERVED0[58];    /* 0x018 .. 0x0FC */
+    __IO uint32_t ACR2;             /* 0x100: Access Control Register (Bank 2 mirror) */
+    __IO uint32_t KEYR2;            /* 0x104: Bank 2 Key Register */
+    uint32_t      RESERVED1;        /* 0x108 */
+    __IO uint32_t CR2;              /* 0x10C: Bank 2 Control Register */
+    __IO uint32_t SR2;              /* 0x110: Bank 2 Status Register */
+    __IO uint32_t CCR2;             /* 0x114: Bank 2 Clear Control Register */
 } FLASH_TypeDef;
 
-#define FLASH               ((FLASH_TypeDef *)FLASH_R_BASE)
+#define FLASH                       ((FLASH_TypeDef *)FLASH_R_BASE)
 #define FLASH_ACR_LATENCY_Pos       (0U)
 #define FLASH_ACR_LATENCY_Msk       (0x0FUL << FLASH_ACR_LATENCY_Pos)
 #define FLASH_ACR_WRHIGHFREQ_Pos    (4U)
 #define FLASH_ACR_WRHIGHFREQ_Msk    (0x03UL << FLASH_ACR_WRHIGHFREQ_Pos)
+
+#define FLASH_KEY1                  (0x45670123UL)
+#define FLASH_KEY2                  (0xCDEF89ABUL)
+
+#define FLASH_CR_LOCK               (1UL << 0)
+#define FLASH_CR_PG                 (1UL << 1)
+#define FLASH_CR_SER                (1UL << 2)
+#define FLASH_CR_PSIZE_32           (2UL << 4)
+#define FLASH_CR_PSIZE_64           (3UL << 4)
+#define FLASH_CR_FW                 (1UL << 6)
+#define FLASH_CR_START              (1UL << 7)
+#define FLASH_CR_SNB_Pos            (8U)
+#define FLASH_CR_SNB_Msk            (0x07UL << FLASH_CR_SNB_Pos)
+
+#define FLASH_SR_BSY                (1UL << 0)
+#define FLASH_SR_WBNE               (1UL << 1)
+#define FLASH_SR_QW                 (1UL << 2)
+#define FLASH_SR_EOP                (1UL << 16)
+#define FLASH_SR_ERR_MASK           (0x07EE0000UL)
+#define FLASH_CCR_CLR_ALL           (0x07FF0000UL)
 
 /* ----------------------------------------------------------------------------
  * PWR Registers (0x58024800)
@@ -69,6 +105,9 @@ typedef struct {
 #define PWR_CSR1_ACTVOSRDY  (1UL << 13)
 #define PWR_CR3_LDOEN       (1UL << 1)
 #define PWR_CR3_SCUEN       (1UL << 2)
+#define PWR_CR3_USB33DEN    (1UL << 24)
+#define PWR_CR3_USBREGEN    (1UL << 25)
+#define PWR_CR3_USB33RDY    (1UL << 26)
 #define PWR_D3CR_VOSRDY     (1UL << 13)
 #define PWR_D3CR_VOS_Pos    (14U)
 #define PWR_D3CR_VOS_Msk    (0x03UL << PWR_D3CR_VOS_Pos)
@@ -103,7 +142,8 @@ typedef struct {
     __IO uint32_t D3CCIPR;      /* 0x58 */
     uint32_t      RESERVED2B[13]; /* 0x5C .. 0x8C */
     __IO uint32_t APB1LRSTR;    /* 0x90 */
-    uint32_t      RESERVED2C[16]; /* 0x94 .. 0xD0 */
+    uint32_t      RESERVED2C[15]; /* 0x94 .. 0xCC */
+    __IO uint32_t RSR;          /* 0xD0: Reset Status Register */
     __IO uint32_t AHB3ENR;      /* 0xD4 */
     __IO uint32_t AHB1ENR;      /* 0xD8 */
     __IO uint32_t AHB2ENR;      /* 0xDC */
@@ -147,6 +187,12 @@ typedef struct {
 #define RCC_PLLCFGR_DIVQ1EN         (1UL << 17)
 #define RCC_PLLCFGR_DIVR1EN         (1UL << 18)
 
+#define RCC_RSR_RMVF            (1UL << 16)
+#define RCC_RSR_PINRSTF         (1UL << 22)
+#define RCC_RSR_PORRSTF         (1UL << 23)
+#define RCC_RSR_SFTRSTF         (1UL << 24)
+#define RCC_RSR_IWDG1RSTF       (1UL << 26)
+
 #define RCC_AHB3ENR_DMA2DEN     (1UL << 4)
 #define RCC_AHB3ENR_JPGDECEN    (1UL << 5)
 #define RCC_AHB1ENR_DMA1EN      (1UL << 0)
@@ -157,6 +203,9 @@ typedef struct {
 #define RCC_AHB4ENR_GPIOCEN     (1UL << 2)
 #define RCC_AHB4ENR_GPIODEN     (1UL << 3)
 #define RCC_AHB4ENR_GPIOEEN     (1UL << 4)
+#define RCC_APB1LENR_TIM2EN     (1UL << 0)
+#define RCC_APB1LENR_TIM4EN     (1UL << 2)
+#define RCC_APB1LENR_TIM12EN    (1UL << 6)
 #define RCC_APB1LENR_SPI2EN     (1UL << 14)
 #define RCC_APB1LENR_USART3EN   (1UL << 18)
 #define RCC_APB1LENR_I2C1EN     (1UL << 21)
@@ -278,8 +327,10 @@ typedef struct {
 #define DMAMUX1_REQ_USART3_TX   (46UL)
 #define DMAMUX1_REQ_DCMI        (75UL)
 
-/* NVIC Interrupt Set-Enable Registers */
+/* NVIC Interrupt Control Registers */
 #define NVIC_ISER               ((volatile uint32_t *)0xE000E100UL)
+#define NVIC_ICER               ((volatile uint32_t *)0xE000E180UL)
+#define NVIC_ICPR               ((volatile uint32_t *)0xE000E280UL)
 #define NVIC_IRQ_DMA1_STREAM0   (11U)
 #define NVIC_IRQ_DMA2_STREAM1   (57U)
 #define NVIC_IRQ_DCMI           (78U)
@@ -342,13 +393,43 @@ typedef struct {
 } TIM_TypeDef;
 
 #define TIM1                    ((TIM_TypeDef *)TIM1_BASE)
+#define TIM2                    ((TIM_TypeDef *)TIM2_BASE)
+#define TIM4                    ((TIM_TypeDef *)TIM4_BASE)
+#define TIM12                   ((TIM_TypeDef *)TIM12_BASE)
 #define TIM_CR1_CEN             (1UL << 0)
 #define TIM_CR1_ARPE            (1UL << 7)
 #define TIM_EGR_UG              (1UL << 0)
 #define TIM_CCMR1_OC1PE         (1UL << 3)
 #define TIM_CCMR1_OC1M_PWM1     (6UL << 4)
+#define TIM_CCMR1_OC2PE         (1UL << 11)
+#define TIM_CCMR1_OC2M_PWM1     (6UL << 12)
+#define TIM_CCMR2_OC3PE         (1UL << 3)
+#define TIM_CCMR2_OC3M_PWM1     (6UL << 4)
+#define TIM_CCMR2_OC4PE         (1UL << 11)
+#define TIM_CCMR2_OC4M_PWM1     (6UL << 12)
 #define TIM_CCER_CC1E           (1UL << 0)
+#define TIM_CCER_CC2E           (1UL << 4)
+#define TIM_CCER_CC3E           (1UL << 8)
+#define TIM_CCER_CC4E           (1UL << 12)
 #define TIM_BDTR_MOE            (1UL << 15)
+
+/* ----------------------------------------------------------------------------
+ * Independent Watchdog 1 (IWDG1 @ 0x58004800, 32 kHz LSI)
+ * ---------------------------------------------------------------------------- */
+typedef struct {
+    __IO uint32_t KR;       /* 0x00: Key Register */
+    __IO uint32_t PR;       /* 0x04: Prescaler Register */
+    __IO uint32_t RLR;      /* 0x08: Reload Register */
+    __IO uint32_t SR;       /* 0x0C: Status Register */
+    __IO uint32_t WINR;     /* 0x10: Window Register */
+} IWDG_TypeDef;
+
+#define IWDG1                   ((IWDG_TypeDef *)IWDG1_BASE)
+#define IWDG_KEY_ENABLE         (0x0000CCCCUL)
+#define IWDG_KEY_RELOAD         (0x0000AAAAUL)
+#define IWDG_KEY_UNLOCK         (0x00005555UL)
+#define IWDG_SR_PVU             (1UL << 0)
+#define IWDG_SR_RVU             (1UL << 1)
 
 /* ----------------------------------------------------------------------------
  * DCMI Digital Camera Interface Registers (0x48020000)

@@ -36,9 +36,14 @@ int hw_dma2d_fill_rgb565(
     DMA2D->NLR    = ((uint32_t)w << 16) | (uint32_t)h;
     DMA2D->CR    |= DMA2D_CR_START;
 
-    while ((DMA2D->ISR & DMA2D_ISR_TCIF) == 0U) {
+    uint32_t guard = 20000000UL;
+    while ((DMA2D->ISR & (DMA2D_ISR_TCIF | 0x09UL)) == 0U && --guard > 0U) {
     }
-    DMA2D->IFCR = DMA2D_IFCR_CTCIF;
+    uint32_t isr = DMA2D->ISR;
+    DMA2D->IFCR = DMA2D_IFCR_CTCIF | 0x3FUL;
+    if ((isr & DMA2D_ISR_TCIF) == 0U || (isr & 0x09UL) != 0U) {
+        return -1;
+    }
 
     /* Invalidate D-Cache so subsequent CPU reads see DMA2D-filled pixels */
     scb_invalidate_dcache_by_addr(dst_ptr, region_bytes);
@@ -79,9 +84,14 @@ int hw_dma2d_copy_rgb565(
     DMA2D->NLR     = ((uint32_t)w << 16) | (uint32_t)h;
     DMA2D->CR     |= DMA2D_CR_START;
 
-    while ((DMA2D->ISR & DMA2D_ISR_TCIF) == 0U) {
+    uint32_t guard = 20000000UL;
+    while ((DMA2D->ISR & (DMA2D_ISR_TCIF | 0x09UL)) == 0U && --guard > 0U) {
     }
-    DMA2D->IFCR = DMA2D_IFCR_CTCIF;
+    uint32_t isr = DMA2D->ISR;
+    DMA2D->IFCR = DMA2D_IFCR_CTCIF | 0x3FUL;
+    if ((isr & DMA2D_ISR_TCIF) == 0U || (isr & 0x09UL) != 0U) {
+        return -1;
+    }
 
     scb_invalidate_dcache_by_addr(dst_ptr, dst_span);
     return 0;
@@ -96,14 +106,19 @@ void hw_jpeg_init(void) {
 }
 
 void hw_jpeg_encode_start(uint16_t width, uint16_t height, uint8_t color_ycbcr) {
-    /* Number of 8x8 MCUs for grayscale (Y only) or 4:2:0 YCbCr */
-    uint32_t mcu_x = ((uint32_t)width + 7U) / 8U;
-    uint32_t mcu_y = ((uint32_t)height + 7U) / 8U;
-    uint32_t nmcu  = (mcu_x * mcu_y) - 1U;
+    if (width == 0U || height == 0U) {
+        return;
+    }
+    /* Number of MCUs: 8x8 for grayscale (Y only) or 16x16 for 4:2:0 YCbCr */
+    uint32_t mcu_sz = color_ycbcr ? 16U : 8U;
+    uint32_t mcu_x  = ((uint32_t)width  + mcu_sz - 1U) / mcu_sz;
+    uint32_t mcu_y  = ((uint32_t)height + mcu_sz - 1U) / mcu_sz;
+    uint32_t nmcu   = (mcu_x * mcu_y) - 1U;
 
     JPEG->CONFR0 = 0U;
-    /* Encode mode (DE=0), auto header generation (HDR=1), YSIZE in bits [31:16] */
-    uint32_t cs_nf = color_ycbcr ? ((1UL << 6) | (2UL << 0) | (2UL << 4)) : 0UL;
+    /* Encode mode (DE=0), auto header generation (HDR=1), YSIZE in bits [31:16];
+     * NS=2 (3 components) & NF=2 (3 components) for 4:2:0 YCbCr (RM0433 §32.6.2) */
+    uint32_t cs_nf = color_ycbcr ? ((2UL << 6) | (2UL << 0) | (2UL << 4)) : 0UL;
     JPEG->CONFR1 = cs_nf | (1UL << 8) | ((uint32_t)height << 16);
     JPEG->CONFR2 = nmcu;
     JPEG->CONFR3 = ((uint32_t)width << 16);

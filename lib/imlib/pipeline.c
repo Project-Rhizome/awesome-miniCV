@@ -4,6 +4,7 @@
 #include "fb_alloc.h"
 #include "mem_layout.h"
 
+#include <math.h>
 #include <string.h>
 
 /* ============================================================================
@@ -90,11 +91,18 @@ static uint16_t pipe_uf_union(uint16_t *parent, uint16_t a, uint16_t b) {
 static inline void pipe_link_runs_row(pipe_rle_ctx_t *ctx, size_t curr_count, uint32_t abs_y) {
     ctx->runs_total += (uint32_t)curr_count;
 
+    size_t j_start = 0U;
     for (size_t i = 0U; i < curr_count; ++i) {
         pipe_run_t *cr = &ctx->curr_runs[i];
         uint16_t root = 0U;
 
-        for (size_t j = 0U; j < ctx->prev_count; ++j) {
+        /* Both prev_runs and curr_runs are sorted by x0: advance j_start monotonically
+         * so run linking is strictly O(R) instead of O(R^2) on dense 1280-px rows! */
+        while (j_start < ctx->prev_count && ctx->prev_runs[j_start].x1 < cr->x0) {
+            j_start++;
+        }
+
+        for (size_t j = j_start; j < ctx->prev_count; ++j) {
             const pipe_run_t *pr = &ctx->prev_runs[j];
             if (pr->x0 > cr->x1) { break; }
             if (pr->x1 < cr->x0) { continue; }
@@ -258,6 +266,7 @@ static void pipe_ingest_bitpacked_row(
                 uint32_t w  = 0U;
                 for (; (rx + 32U) <= rw; rx += 32U, ++w) {
                     uint32_t acc0 = 0U, acc1 = 0U;
+                    /* Keep 4-pixel inner unroll so live registers fit in Cortex-M7 without stack spills. */
                     for (uint32_t sub = 0U; sub < 32U; sub += 4U) {
                         uint32_t p01 = load_u32_unaligned(&row[rx + sub]);
                         uint32_t p23 = load_u32_unaligned(&row[rx + sub + 2U]);
@@ -333,14 +342,16 @@ static void pipe_ingest_bitpacked_row(
     for (uint32_t rx = 0U; rx < rw; ++rx) {
         float dx    = (float)(x_begin + rx) - cx;
         float scale = 1.0f + (dx * dx + dy2) * k1_inv;
-        int32_t sx  = (int32_t)(cx + dx * scale);
-        int32_t sy  = (int32_t)(cy + dy * scale);
-        if (sx < 0 || sy < 0 || (uint32_t)sx >= img->w || (uint32_t)sy >= img->h) {
+        float sx_f  = cx + dx * scale;
+        float sy_f  = cy + dy * scale;
+        if (!(sx_f >= 0.0f && sy_f >= 0.0f && sx_f < (float)img->w && sy_f < (float)img->h)) {
             continue;
         }
+        uint32_t sx = (uint32_t)sx_f;
+        uint32_t sy = (uint32_t)sy_f;
         uint8_t c = (img->pixfmt == PIXFORMAT_GRAYSCALE)
-                  ? lut[img->data[(uint32_t)sy * stride + (uint32_t)sx]]
-                  : lut[((const uint16_t *)img->data)[(uint32_t)sy * stride + (uint32_t)sx]];
+                  ? lut[img->data[sy * stride + sx]]
+                  : lut[((const uint16_t *)img->data)[sy * stride + sx]];
         if (c == 0U) { continue; }
         uint32_t w   = rx >> 5;
         uint32_t bit = 1UL << (rx & 31U);
@@ -601,14 +612,14 @@ static void pipe_ingest_byte_row(
     for (uint32_t rx = 0U; rx < rw; ++rx) {
         float dx    = (float)(x_begin + rx) - cx;
         float scale = 1.0f + (dx * dx + dy2) * k1_inv;
-        int32_t sx  = (int32_t)(cx + dx * scale);
-        int32_t sy  = (int32_t)(cy + dy * scale);
-        if (sx < 0 || sy < 0 || (uint32_t)sx >= img->w || (uint32_t)sy >= img->h) {
+        float sx_f  = cx + dx * scale;
+        float sy_f  = cy + dy * scale;
+        if (!(sx_f >= 0.0f && sy_f >= 0.0f && sx_f < (float)img->w && sy_f < (float)img->h)) {
             dst_mask[rx] = 0U;
         } else if (img->pixfmt == PIXFORMAT_GRAYSCALE) {
-            dst_mask[rx] = lut[img->data[(uint32_t)sy * stride + (uint32_t)sx]];
+            dst_mask[rx] = lut[img->data[(uint32_t)sy_f * stride + (uint32_t)sx_f]];
         } else {
-            dst_mask[rx] = lut[((const uint16_t *)img->data)[(uint32_t)sy * stride + (uint32_t)sx]];
+            dst_mask[rx] = lut[((const uint16_t *)img->data)[(uint32_t)sy_f * stride + (uint32_t)sx_f]];
         }
     }
 }
@@ -752,11 +763,26 @@ MEM_SECTION_ITCM int imlib_fused_find_blobs(
     if (local_cfg.color_space == IMLIB_CS_LAB && img->pixfmt != PIXFORMAT_RGB565) {
         return IMLIB_ERR_INVALID;
     }
+    if (!isfinite(local_cfg.lens_k1)) {
+        return IMLIB_ERR_INVALID;
+    }
     if (local_cfg.morph_op != IMLIB_MORPH_NONE &&
         local_cfg.morph_op != IMLIB_MORPH_ERODE &&
         local_cfg.morph_op != IMLIB_MORPH_DILATE &&
         local_cfg.morph_op != IMLIB_MORPH_OPEN) {
         return IMLIB_ERR_INVALID;
+    }
+
+    const uint32_t rw         = r.w;
+    const uint32_t rh         = r.h;
+    const uint32_t nwords     = (rw + 31U) >> 5;
+    const size_t   slot_words = num_thresholds * (size_t)nwords;
+    const size_t   slot_bytes = slot_words * sizeof(uint32_t);
+    const int      use_bitpack = (local_cfg.denoise_3x3 == 0U) &&
+                                 (rw <= PIPE_BITPACK_MAX_RW) &&
+                                 ((8U * slot_bytes) <= IMLIB_DTCM_SCRATCH_BYTES);
+    if (!use_bitpack && local_cfg.morph_op != IMLIB_MORPH_NONE) {
+        return IMLIB_ERR_UNSUPPORTED;
     }
 
     const uint8_t *lut = (img->pixfmt == PIXFORMAT_GRAYSCALE)
@@ -765,9 +791,9 @@ MEM_SECTION_ITCM int imlib_fused_find_blobs(
                               ? imlib_prepare_rgb565_lab_lut8(thresholds, num_thresholds)
                               : imlib_prepare_rgb565_lut8(thresholds, num_thresholds));
 
-    const uint32_t rw           = r.w;
-    const uint32_t rh           = r.h;
-    const size_t   max_row_runs = ((size_t)rw / 2U) + 2U;
+    const size_t max_row_runs = (num_thresholds > 1U)
+                              ? ((size_t)rw + 2U)
+                              : (((size_t)rw / 2U) + 2U);
 
     size_t used_before = fb_alloc_get_used();
     fb_alloc_reset_peak();
@@ -792,13 +818,6 @@ MEM_SECTION_ITCM int imlib_fused_find_blobs(
         return IMLIB_ERR_NOMEM;
     }
     ctx.parent[0] = 0U;
-
-    const uint32_t nwords     = (rw + 31U) >> 5;
-    const size_t   slot_words = num_thresholds * (size_t)nwords;
-    const size_t   slot_bytes = slot_words * sizeof(uint32_t);
-    const int      use_bitpack = (local_cfg.denoise_3x3 == 0U) &&
-                                 (rw <= PIPE_BITPACK_MAX_RW) &&
-                                 ((8U * slot_bytes) <= IMLIB_DTCM_SCRATCH_BYTES);
 
     if (use_bitpack) {
         /* All 8 bit-packed row slots live inside zero-wait DTCM (0 B fb_alloc!) */
@@ -906,7 +925,7 @@ MEM_SECTION_ITCM int imlib_fused_find_blobs(
         }
         uint8_t *in_rows[3] = { &ring_in[0], &ring_in[rw], &ring_in[2U * rw] };
 
-        if (rw < 3U || rh < 3U) {
+        if (local_cfg.denoise_3x3 == 0U || rw < 3U || rh < 3U) {
             for (uint32_t ry = 0U; ry < rh; ++ry) {
                 pipe_ingest_byte_row(img, lut, r.y + ry, r.x, rw, local_cfg.lens_k1, row_out);
                 pipe_consume_byte_row(&ctx, row_out, rw, r.y + ry);
@@ -1041,7 +1060,9 @@ int imlib_stream_begin(
                     ? imlib_prepare_rgb565_lab_lut8(thresholds, num_thresholds)
                     : imlib_prepare_rgb565_lut8(thresholds, num_thresholds));
 
-    const size_t max_row_runs = ((size_t)w / 2U) + 2U;
+    const size_t max_row_runs = (num_thresholds > 1U)
+                              ? ((size_t)w + 2U)
+                              : (((size_t)w / 2U) + 2U);
     ctx->fb_used_before = fb_alloc_get_used();
     fb_alloc_reset_peak();
     if (fb_alloc_mark() != 0) {
@@ -1172,7 +1193,11 @@ int imlib_stream_finish(
 ) {
     if (out_count != NULL) { *out_count = 0U; }
     if (out_stats != NULL) { memset(out_stats, 0, sizeof(*out_stats)); }
-    if (ctx == NULL || !ctx->active || out_blobs == NULL || max_blobs == 0U || out_count == NULL) {
+    if (ctx == NULL || !ctx->active) {
+        return IMLIB_ERR_INVALID;
+    }
+    if (out_blobs == NULL || max_blobs == 0U || out_count == NULL) {
+        imlib_stream_abort(ctx);
         return IMLIB_ERR_INVALID;
     }
 

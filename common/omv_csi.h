@@ -30,6 +30,7 @@ typedef enum {
     FRAMESIZE_QVGA    = 3, /*  320 x 240 */
     FRAMESIZE_VGA     = 4, /*  640 x 480 */
     FRAMESIZE_HD      = 5, /* 1280 x 720 (Mode B zero-FB line streaming!) */
+    FRAMESIZE_960P    = 6, /* 1280 x 960 (Full MT9M114 array, Mode B zero-FB!) */
 } framesize_t;
 
 /* Mode B zero-framebuffer line-streaming telemetry */
@@ -75,6 +76,28 @@ int csi_stream_find_blobs(
     uint32_t                 timeout_ms
 );
 
+/* Mode B zero-framebuffer sub-pixel bright-spot / laser peak result */
+typedef struct {
+    float    cx;         /* Intensity-weighted 3x3 sub-pixel X centroid */
+    float    cy;         /* Intensity-weighted 3x3 sub-pixel Y centroid */
+    uint16_t peak_x;     /* Integer peak X */
+    uint16_t peak_y;     /* Integer peak Y */
+    uint8_t  peak_val;   /* Peak grayscale intensity (0..255) */
+    uint8_t  found;      /* 1 if peak_val >= min_luma, else 0 */
+    uint32_t pixels;     /* Count of pixels >= min_luma */
+} csi_peak_t;
+
+/* Mode B: Zero-framebuffer sub-pixel bright peak / laser centroid tracker.
+ * Runs in 20 KB ping-pong DMA strips up to HD 1280x720 grayscale (~9 ms/frame). */
+int csi_stream_find_peak(
+    pixformat_t         pixfmt,
+    framesize_t         framesize,
+    uint8_t             min_luma,
+    csi_peak_t         *out_peak,
+    csi_stream_stats_t *out_stats,
+    uint32_t            timeout_ms
+);
+
 /* Diagnostics & metadata */
 const char *csi_get_backend_name(void);
 uint32_t    csi_get_frame_seq(void);
@@ -88,6 +111,11 @@ int csi_reg_read16(uint16_t reg, uint16_t *out_val);
 int csi_reg_write(uint16_t reg, uint16_t val, uint8_t bits);
 int csi_apply_config(void);
 
+/* High-level ISP manual controls for deterministic lighting (laser/line/factory) */
+int csi_set_auto_exposure(int enable, int32_t exposure_us);
+int csi_set_auto_gain(int enable, int32_t gain_db);
+int csi_set_auto_whitebal(int enable);
+
 /* Utility: resolve framesize_t to (width, height) */
 static inline int csi_framesize_dims(framesize_t fs, uint32_t *out_w, uint32_t *out_h) {
     uint32_t w = 0U, h = 0U;
@@ -97,6 +125,7 @@ static inline int csi_framesize_dims(framesize_t fs, uint32_t *out_w, uint32_t *
         case FRAMESIZE_QVGA:   w = 320U;  h = 240U; break;
         case FRAMESIZE_VGA:    w = 640U;  h = 480U; break;
         case FRAMESIZE_HD:     w = 1280U; h = 720U; break;
+        case FRAMESIZE_960P:   w = 1280U; h = 960U; break;
         default: return CSI_ERR_INVALID;
     }
     if (out_w != NULL) { *out_w = w; }

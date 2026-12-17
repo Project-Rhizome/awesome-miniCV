@@ -62,7 +62,29 @@ static void build_binary_gray_lut(const imlib_threshold_t *thresholds, size_t nu
     }
 }
 
-static inline void rgb565_row_to_luma(const uint16_t *src, uint8_t *dst, uint32_t len) {
+MEM_SECTION_ITCM __attribute__((noinline))
+static void copy_row_u32(uint8_t *dst, const uint8_t *src, uint32_t len) {
+    uint32_t x = 0U;
+    for (; (x + 16U) <= len; x += 16U) {
+        uint32_t v0 = load_u32_unaligned(&src[x]);
+        uint32_t v1 = load_u32_unaligned(&src[x + 4U]);
+        uint32_t v2 = load_u32_unaligned(&src[x + 8U]);
+        uint32_t v3 = load_u32_unaligned(&src[x + 12U]);
+        store_u32_unaligned(&dst[x],       v0);
+        store_u32_unaligned(&dst[x + 4U],  v1);
+        store_u32_unaligned(&dst[x + 8U],  v2);
+        store_u32_unaligned(&dst[x + 12U], v3);
+    }
+    for (; (x + 4U) <= len; x += 4U) {
+        store_u32_unaligned(&dst[x], load_u32_unaligned(&src[x]));
+    }
+    for (; x < len; ++x) {
+        dst[x] = src[x];
+    }
+}
+
+MEM_SECTION_ITCM __attribute__((noinline))
+static void rgb565_row_to_luma(const uint16_t *src, uint8_t *dst, uint32_t len) {
     uint32_t x = 0U;
     for (; (x + 4U) <= len; x += 4U) {
         uint32_t p01 = load_u32_unaligned(&src[x]);
@@ -473,8 +495,166 @@ static inline uint32_t abs_i32_branchless(int32_t v) {
     return (uint32_t)((v ^ m) - m);
 }
 
-/* Factorized + ARMv7E-M Dual-16-bit SIMD Sobel row kernel (4 pixels per loop) */
-static inline void sobel_row_simd_gray(
+#if defined(__ARM_FEATURE_DSP) || defined(__ARM_ARCH_7EM__)
+typedef struct {
+    const uint8_t *r0;
+    const uint8_t *r1;
+    const uint8_t *r2;
+    void          *dst;
+    uint32_t       s_prev;
+    uint32_t       d_prev;
+    uint32_t       thr_pair;
+    uint32_t       nblocks;
+} sobel_loop_ctx_t;
+
+/* Zero-spill Cortex-M7 dual-16-bit SIMD 4-px/iter Grayscale Sobel loop (AAPCS 8B-aligned) */
+MEM_SECTION_ITCM __attribute__((naked, noinline))
+static void sobel_4px_loop_gray_asm(sobel_loop_ctx_t *ctx) {
+    (void)ctx;
+    __asm__ volatile(
+        "push   {r0, r4-r11, lr}\n"
+        "ldmia  r0, {r0-r7}\n"
+        "1:\n"
+        "ldr    r8,  [r0], #4\n"
+        "ldr    r10, [r2], #4\n"
+        "uxtb16 r11, r8\n"
+        "uxtb16 r12, r10\n"
+        "sadd16 lr,  r11, r12\n"
+        "ssub16 r11, r12, r11\n"
+        "uxtb16 r8,  r8,  ror #8\n"
+        "uxtb16 r10, r10, ror #8\n"
+        "sadd16 r12, r8,  r10\n"
+        "ssub16 r8,  r10, r8\n"
+        "ldr    r10, [r1], #4\n"
+        "uxtb16 r9,  r10\n"
+        "uxtb16 r10, r10, ror #8\n"
+        "sadd16 r9,  r9,  r9\n"
+        "sadd16 r10, r10, r10\n"
+        "sadd16 lr,  lr,  r9\n"
+        "sadd16 r12, r12, r10\n"
+        /* gx_e = se - {s_m1,s1}, gx_o = so - {s_0,s2}, update s_prev={s3,s4} */
+        "pkhbt  r9,  r4,  lr,  lsl #16\n"
+        "lsrs   r10, r4,  #16\n"
+        "pkhbt  r10, r10, r12, lsl #16\n"
+        "ssub16 r9,  lr,  r9\n"
+        "ssub16 r10, r12, r10\n"
+        "pkhtb  r4,  r12, lr,  asr #16\n"
+        /* |gx_e|, |gx_o| */
+        "movs   r12, #0\n"
+        "ssub16 lr,  r12, r9\n"
+        "sel    r9,  lr,  r9\n"
+        "ssub16 lr,  r12, r10\n"
+        "sel    r10, lr,  r10\n"
+        /* gy_e, gy_o, update d_prev={d3,d4} */
+        "lsrs   r12, r5,  #16\n"
+        "pkhbt  r12, r12, r8,  lsl #16\n"
+        "pkhbt  lr,  r5,  r11, lsl #16\n"
+        "pkhtb  r5,  r8,  r11, asr #16\n"
+        "sadd16 lr,  lr,  r11\n"
+        "sadd16 r8,  r12, r8\n"
+        "sadd16 r12, r12, r12\n"
+        "sadd16 r11, r11, r11\n"
+        "sadd16 lr,  lr,  r12\n"
+        "sadd16 r8,  r8,  r11\n"
+        /* |gy_e|, |gy_o|, L1 mag, threshold -> 4 packed bytes */
+        "movs   r12, #0\n"
+        "ssub16 r11, r12, lr\n"
+        "sel    lr,  r11, lr\n"
+        "ssub16 r11, r12, r8\n"
+        "sel    r8,  r11, r8\n"
+        "sadd16 r9,  r9,  lr\n"
+        "sadd16 r10, r10, r8\n"
+        "mov.w  r11, #0x00FF00FF\n"
+        "ssub16 lr,  r9,  r6\n"
+        "sel    r9,  r11, r12\n"
+        "ssub16 lr,  r10, r6\n"
+        "sel    r10, r11, r12\n"
+        "orr    r9,  r9,  r10, lsl #8\n"
+        "str    r9,  [r3], #4\n"
+        "subs   r7,  #1\n"
+        "bne    1b\n"
+        "ldr    r8,  [sp, #0]\n"
+        "str    r4,  [r8, #16]\n"
+        "str    r5,  [r8, #20]\n"
+        "pop    {r0, r4-r11, pc}\n"
+    );
+}
+
+/* Zero-spill Cortex-M7 dual-16-bit SIMD 4-px/iter RGB565 Sobel loop (AAPCS 8B-aligned) */
+MEM_SECTION_ITCM __attribute__((naked, noinline))
+static void sobel_4px_loop_rgb565_asm(sobel_loop_ctx_t *ctx) {
+    (void)ctx;
+    __asm__ volatile(
+        "push   {r0, r4-r11, lr}\n"
+        "ldmia  r0, {r0-r7}\n"
+        "1:\n"
+        "ldr    r8,  [r0], #4\n"
+        "ldr    r10, [r2], #4\n"
+        "uxtb16 r11, r8\n"
+        "uxtb16 r12, r10\n"
+        "sadd16 lr,  r11, r12\n"
+        "ssub16 r11, r12, r11\n"
+        "uxtb16 r8,  r8,  ror #8\n"
+        "uxtb16 r10, r10, ror #8\n"
+        "sadd16 r12, r8,  r10\n"
+        "ssub16 r8,  r10, r8\n"
+        "ldr    r10, [r1], #4\n"
+        "uxtb16 r9,  r10\n"
+        "uxtb16 r10, r10, ror #8\n"
+        "sadd16 r9,  r9,  r9\n"
+        "sadd16 r10, r10, r10\n"
+        "sadd16 lr,  lr,  r9\n"
+        "sadd16 r12, r12, r10\n"
+        "pkhbt  r9,  r4,  lr,  lsl #16\n"
+        "lsrs   r10, r4,  #16\n"
+        "pkhbt  r10, r10, r12, lsl #16\n"
+        "ssub16 r9,  lr,  r9\n"
+        "ssub16 r10, r12, r10\n"
+        "pkhtb  r4,  r12, lr,  asr #16\n"
+        "movs   r12, #0\n"
+        "ssub16 lr,  r12, r9\n"
+        "sel    r9,  lr,  r9\n"
+        "ssub16 lr,  r12, r10\n"
+        "sel    r10, lr,  r10\n"
+        "lsrs   r12, r5,  #16\n"
+        "pkhbt  r12, r12, r8,  lsl #16\n"
+        "pkhbt  lr,  r5,  r11, lsl #16\n"
+        "pkhtb  r5,  r8,  r11, asr #16\n"
+        "sadd16 lr,  lr,  r11\n"
+        "sadd16 r8,  r12, r8\n"
+        "sadd16 r12, r12, r12\n"
+        "sadd16 r11, r11, r11\n"
+        "sadd16 lr,  lr,  r12\n"
+        "sadd16 r8,  r8,  r11\n"
+        "movs   r12, #0\n"
+        "ssub16 r11, r12, lr\n"
+        "sel    lr,  r11, lr\n"
+        "ssub16 r11, r12, r8\n"
+        "sel    r8,  r11, r8\n"
+        "sadd16 r9,  r9,  lr\n"
+        "sadd16 r10, r10, r8\n"
+        "mvn    r11, #0\n"
+        "ssub16 lr,  r9,  r6\n"
+        "sel    r9,  r11, r12\n"
+        "ssub16 lr,  r10, r6\n"
+        "sel    r10, r11, r12\n"
+        "pkhbt  r8,  r9,  r10, lsl #16\n"
+        "pkhtb  r9,  r10, r9,  asr #16\n"
+        "str    r8,  [r3], #4\n"
+        "str    r9,  [r3], #4\n"
+        "subs   r7,  #1\n"
+        "bne    1b\n"
+        "ldr    r8,  [sp, #0]\n"
+        "str    r4,  [r8, #16]\n"
+        "str    r5,  [r8, #20]\n"
+        "pop    {r0, r4-r11, pc}\n"
+    );
+}
+#endif
+
+/* Fully-vectorized ARMv7E-M Dual-16-bit SIMD Sobel row kernel (zero scalar unpacking, 4 px/loop) */
+MEM_SECTION_ITCM __attribute__((noinline))
+static void sobel_row_simd_gray(
     const uint8_t *r0,
     const uint8_t *r1,
     const uint8_t *r2,
@@ -491,49 +671,86 @@ static inline void sobel_row_simd_gray(
     int32_t d_0  = (int32_t)r2[1] - (int32_t)r0[1];
 
     uint32_t rx = 1U;
+
+#if defined(__ARM_FEATURE_DSP) || defined(__ARM_ARCH_7EM__)
+    if (rw >= 9U) {
+        /* Scalar prologue for rx = 1, 2, 3 -> aligns SIMD loop to rx = 4, 8, 12...
+         * Combined with +3 DTCM row offset, &r0[rx+1] and &dst[rx] are 4-byte aligned! */
+        for (; rx < 4U; ++rx) {
+            int32_t s1 = (int32_t)r0[rx + 1U] + ((int32_t)r1[rx + 1U] << 1) + (int32_t)r2[rx + 1U];
+            int32_t d1 = (int32_t)r2[rx + 1U] - (int32_t)r0[rx + 1U];
+            uint32_t mag = abs_i32_branchless(s1 - s_m1) + abs_i32_branchless(d_m1 + (d_0 << 1) + d1);
+            dst[rx] = (mag >= thr) ? 0xFFU : 0x00U;
+            s_m1 = s_0; s_0 = s1;
+            d_m1 = d_0; d_0 = d1;
+        }
+        uint32_t nblocks = ((rw - 1U) - rx) >> 2;
+        if (nblocks > 0U) {
+            sobel_loop_ctx_t ctx = {
+                .r0       = &r0[rx + 1U],
+                .r1       = &r1[rx + 1U],
+                .r2       = &r2[rx + 1U],
+                .dst      = &dst[rx],
+                .s_prev   = ((uint32_t)(uint16_t)s_m1) | ((uint32_t)(uint16_t)s_0 << 16),
+                .d_prev   = ((uint32_t)(uint16_t)d_m1) | ((uint32_t)(uint16_t)d_0 << 16),
+                .thr_pair = thr | (thr << 16),
+                .nblocks  = nblocks,
+            };
+            sobel_4px_loop_gray_asm(&ctx);
+            rx  += nblocks * 4U;
+            s_m1 = (int16_t)(ctx.s_prev & 0xFFFFU);
+            s_0  = (int16_t)(ctx.s_prev >> 16);
+            d_m1 = (int16_t)(ctx.d_prev & 0xFFFFU);
+            d_0  = (int16_t)(ctx.d_prev >> 16);
+        }
+    }
+#else
+    uint32_t s_prev = ((uint32_t)(uint16_t)s_m1) | ((uint32_t)(uint16_t)s_0 << 16);
+    uint32_t d_prev = ((uint32_t)(uint16_t)d_m1) | ((uint32_t)(uint16_t)d_0 << 16);
+    const uint32_t thr_pair = thr | (thr << 16);
+    const uint32_t zero     = 0U;
+    const uint32_t fg_mask  = 0x00FF00FFUL;
+
     for (; (rx + 4U) <= (rw - 1U); rx += 4U) {
         uint32_t w0 = load_u32_unaligned(&r0[rx + 1U]);
         uint32_t w1 = load_u32_unaligned(&r1[rx + 1U]);
         uint32_t w2 = load_u32_unaligned(&r2[rx + 1U]);
 
-        /* Even columns: rx+1 (lo16) and rx+3 (hi16) */
         uint32_t e0 = arm_uxtb16(w0);
         uint32_t e1 = arm_uxtb16(w1);
         uint32_t e2 = arm_uxtb16(w2);
         uint32_t se = arm_sadd16(arm_sadd16(e0, e2), arm_sadd16(e1, e1));
         uint32_t de = arm_ssub16(e2, e0);
 
-        /* Odd columns: rx+2 (lo16) and rx+4 (hi16) */
         uint32_t o0 = arm_uxtb16_ror8(w0);
         uint32_t o1 = arm_uxtb16_ror8(w1);
         uint32_t o2 = arm_uxtb16_ror8(w2);
         uint32_t so = arm_sadd16(arm_sadd16(o0, o2), arm_sadd16(o1, o1));
         uint32_t do_ = arm_ssub16(o2, o0);
 
-        int32_t s1 = (int16_t)(se & 0xFFFFU);
-        int32_t s3 = (int16_t)(se >> 16);
-        int32_t d1 = (int16_t)(de & 0xFFFFU);
-        int32_t d3 = (int16_t)(de >> 16);
+        uint32_t abs_gx_e = arm_abs2_s16(arm_ssub16(se, arm_pkhbt_lsl16(s_prev, se)), zero);
+        uint32_t abs_gx_o = arm_abs2_s16(arm_ssub16(so, arm_pkhbt_lsl16(s_prev >> 16, so)), zero);
+        s_prev = arm_pkhtb_asr16(so, se);
 
-        int32_t s2 = (int16_t)(so & 0xFFFFU);
-        int32_t s4 = (int16_t)(so >> 16);
-        int32_t d2 = (int16_t)(do_ & 0xFFFFU);
-        int32_t d4 = (int16_t)(do_ >> 16);
+        uint32_t d_o_left = arm_pkhbt_lsl16(d_prev >> 16, do_);
+        uint32_t gy_e     = arm_sadd16(arm_sadd16(arm_pkhbt_lsl16(d_prev, de), de),
+                                       arm_sadd16(d_o_left, d_o_left));
+        uint32_t gy_o     = arm_sadd16(arm_sadd16(d_o_left, do_), arm_sadd16(de, de));
+        d_prev = arm_pkhtb_asr16(do_, de);
 
-        uint32_t m0 = abs_i32_branchless(s1 - s_m1) + abs_i32_branchless(d_m1 + (d_0 << 1) + d1);
-        uint32_t m1 = abs_i32_branchless(s2 - s_0)  + abs_i32_branchless(d_0  + (d1  << 1) + d2);
-        uint32_t m2 = abs_i32_branchless(s3 - s1)   + abs_i32_branchless(d1   + (d2  << 1) + d3);
-        uint32_t m3 = abs_i32_branchless(s4 - s2)   + abs_i32_branchless(d2   + (d3  << 1) + d4);
+        uint32_t mag_e = arm_sadd16(abs_gx_e, arm_abs2_s16(gy_e, zero));
+        uint32_t mag_o = arm_sadd16(abs_gx_o, arm_abs2_s16(gy_o, zero));
+        uint32_t m_e   = arm_ge2_s16_sel(mag_e, thr_pair, fg_mask, zero);
+        uint32_t m_o   = arm_ge2_s16_sel(mag_o, thr_pair, fg_mask, zero);
 
-        uint32_t out = ((m0 >= thr) ? 0x000000FFUL : 0UL) |
-                       ((m1 >= thr) ? 0x0000FF00UL : 0UL) |
-                       ((m2 >= thr) ? 0x00FF0000UL : 0UL) |
-                       ((m3 >= thr) ? 0xFF000000UL : 0UL);
-        store_u32_unaligned(&dst[rx], out);
-
-        s_m1 = s3; s_0 = s4;
-        d_m1 = d3; d_0 = d4;
+        store_u32_unaligned(&dst[rx], m_e | (m_o << 8));
     }
+
+    s_m1 = (int16_t)(s_prev & 0xFFFFU);
+    s_0  = (int16_t)(s_prev >> 16);
+    d_m1 = (int16_t)(d_prev & 0xFFFFU);
+    d_0  = (int16_t)(d_prev >> 16);
+#endif
 
     for (; rx < (rw - 1U); ++rx) {
         int32_t s1 = (int32_t)r0[rx + 1U] + ((int32_t)r1[rx + 1U] << 1) + (int32_t)r2[rx + 1U];
@@ -545,7 +762,8 @@ static inline void sobel_row_simd_gray(
     }
 }
 
-static inline void sobel_row_simd_rgb565(
+MEM_SECTION_ITCM __attribute__((noinline))
+static void sobel_row_simd_rgb565(
     const uint8_t *r0,
     const uint8_t *r1,
     const uint8_t *r2,
@@ -562,6 +780,44 @@ static inline void sobel_row_simd_rgb565(
     int32_t d_0  = (int32_t)r2[1] - (int32_t)r0[1];
 
     uint32_t rx = 1U;
+
+#if defined(__ARM_FEATURE_DSP) || defined(__ARM_ARCH_7EM__)
+    if (rw >= 9U) {
+        for (; rx < 4U; ++rx) {
+            int32_t s1 = (int32_t)r0[rx + 1U] + ((int32_t)r1[rx + 1U] << 1) + (int32_t)r2[rx + 1U];
+            int32_t d1 = (int32_t)r2[rx + 1U] - (int32_t)r0[rx + 1U];
+            uint32_t mag = abs_i32_branchless(s1 - s_m1) + abs_i32_branchless(d_m1 + (d_0 << 1) + d1);
+            dst[rx] = (mag >= thr) ? 0xFFFFU : 0x0000U;
+            s_m1 = s_0; s_0 = s1;
+            d_m1 = d_0; d_0 = d1;
+        }
+        uint32_t nblocks = ((rw - 1U) - rx) >> 2;
+        if (nblocks > 0U) {
+            sobel_loop_ctx_t ctx = {
+                .r0       = &r0[rx + 1U],
+                .r1       = &r1[rx + 1U],
+                .r2       = &r2[rx + 1U],
+                .dst      = &dst[rx],
+                .s_prev   = ((uint32_t)(uint16_t)s_m1) | ((uint32_t)(uint16_t)s_0 << 16),
+                .d_prev   = ((uint32_t)(uint16_t)d_m1) | ((uint32_t)(uint16_t)d_0 << 16),
+                .thr_pair = thr | (thr << 16),
+                .nblocks  = nblocks,
+            };
+            sobel_4px_loop_rgb565_asm(&ctx);
+            rx  += nblocks * 4U;
+            s_m1 = (int16_t)(ctx.s_prev & 0xFFFFU);
+            s_0  = (int16_t)(ctx.s_prev >> 16);
+            d_m1 = (int16_t)(ctx.d_prev & 0xFFFFU);
+            d_0  = (int16_t)(ctx.d_prev >> 16);
+        }
+    }
+#else
+    uint32_t s_prev = ((uint32_t)(uint16_t)s_m1) | ((uint32_t)(uint16_t)s_0 << 16);
+    uint32_t d_prev = ((uint32_t)(uint16_t)d_m1) | ((uint32_t)(uint16_t)d_0 << 16);
+    const uint32_t thr_pair = thr | (thr << 16);
+    const uint32_t zero     = 0U;
+    const uint32_t fg_mask  = 0xFFFFFFFFUL;
+
     for (; (rx + 4U) <= (rw - 1U); rx += 4U) {
         uint32_t w0 = load_u32_unaligned(&r0[rx + 1U]);
         uint32_t w1 = load_u32_unaligned(&r1[rx + 1U]);
@@ -579,31 +835,30 @@ static inline void sobel_row_simd_rgb565(
         uint32_t so = arm_sadd16(arm_sadd16(o0, o2), arm_sadd16(o1, o1));
         uint32_t do_ = arm_ssub16(o2, o0);
 
-        int32_t s1 = (int16_t)(se & 0xFFFFU);
-        int32_t s3 = (int16_t)(se >> 16);
-        int32_t d1 = (int16_t)(de & 0xFFFFU);
-        int32_t d3 = (int16_t)(de >> 16);
+        uint32_t abs_gx_e = arm_abs2_s16(arm_ssub16(se, arm_pkhbt_lsl16(s_prev, se)), zero);
+        uint32_t abs_gx_o = arm_abs2_s16(arm_ssub16(so, arm_pkhbt_lsl16(s_prev >> 16, so)), zero);
+        s_prev = arm_pkhtb_asr16(so, se);
 
-        int32_t s2 = (int16_t)(so & 0xFFFFU);
-        int32_t s4 = (int16_t)(so >> 16);
-        int32_t d2 = (int16_t)(do_ & 0xFFFFU);
-        int32_t d4 = (int16_t)(do_ >> 16);
+        uint32_t d_o_left = arm_pkhbt_lsl16(d_prev >> 16, do_);
+        uint32_t gy_e     = arm_sadd16(arm_sadd16(arm_pkhbt_lsl16(d_prev, de), de),
+                                       arm_sadd16(d_o_left, d_o_left));
+        uint32_t gy_o     = arm_sadd16(arm_sadd16(d_o_left, do_), arm_sadd16(de, de));
+        d_prev = arm_pkhtb_asr16(do_, de);
 
-        uint32_t m0 = abs_i32_branchless(s1 - s_m1) + abs_i32_branchless(d_m1 + (d_0 << 1) + d1);
-        uint32_t m1 = abs_i32_branchless(s2 - s_0)  + abs_i32_branchless(d_0  + (d1  << 1) + d2);
-        uint32_t m2 = abs_i32_branchless(s3 - s1)   + abs_i32_branchless(d1   + (d2  << 1) + d3);
-        uint32_t m3 = abs_i32_branchless(s4 - s2)   + abs_i32_branchless(d2   + (d3  << 1) + d4);
+        uint32_t mag_e = arm_sadd16(abs_gx_e, arm_abs2_s16(gy_e, zero));
+        uint32_t mag_o = arm_sadd16(abs_gx_o, arm_abs2_s16(gy_o, zero));
+        uint32_t m_e   = arm_ge2_s16_sel(mag_e, thr_pair, fg_mask, zero);
+        uint32_t m_o   = arm_ge2_s16_sel(mag_o, thr_pair, fg_mask, zero);
 
-        uint32_t out01 = ((m0 >= thr) ? 0x0000FFFFUL : 0UL) |
-                         ((m1 >= thr) ? 0xFFFF0000UL : 0UL);
-        uint32_t out23 = ((m2 >= thr) ? 0x0000FFFFUL : 0UL) |
-                         ((m3 >= thr) ? 0xFFFF0000UL : 0UL);
-        store_u32_unaligned(&dst[rx],      out01);
-        store_u32_unaligned(&dst[rx + 2U], out23);
-
-        s_m1 = s3; s_0 = s4;
-        d_m1 = d3; d_0 = d4;
+        store_u32_unaligned(&dst[rx],      arm_pkhbt_lsl16(m_e, m_o));
+        store_u32_unaligned(&dst[rx + 2U], arm_pkhtb_asr16(m_o, m_e));
     }
+
+    s_m1 = (int16_t)(s_prev & 0xFFFFU);
+    s_0  = (int16_t)(s_prev >> 16);
+    d_m1 = (int16_t)(d_prev & 0xFFFFU);
+    d_0  = (int16_t)(d_prev >> 16);
+#endif
 
     for (; rx < (rw - 1U); ++rx) {
         int32_t s1 = (int32_t)r0[rx + 1U] + ((int32_t)r1[rx + 1U] << 1) + (int32_t)r2[rx + 1U];
@@ -639,7 +894,10 @@ MEM_SECTION_ITCM int imlib_sobel_edges(
     const uint32_t rw         = r.w;
     const uint32_t rh         = r.h;
     const uint32_t thr        = (uint32_t)edge_threshold;
-    const size_t   ring_bytes = 3U * (size_t)rw;
+    /* Offset each row by +3 bytes inside a 4-byte-strided ring so &lrows[k][5]
+     * (first 4-pixel SIMD load at rx=4) is guaranteed 4-byte aligned in DTCM! */
+    const uint32_t row_stride = (rw + 7U) & ~3U;
+    const size_t   ring_bytes = 3U * (size_t)row_stride;
     int            used_fb    = 0;
 
     uint8_t *ring;
@@ -657,11 +915,11 @@ MEM_SECTION_ITCM int imlib_sobel_edges(
         }
     }
 
-    uint8_t *lrows[3] = { &ring[0], &ring[rw], &ring[2U * rw] };
+    uint8_t *lrows[3] = { &ring[3U], &ring[row_stride + 3U], &ring[2U * row_stride + 3U] };
 
     if (img->pixfmt == PIXFORMAT_GRAYSCALE) {
         for (uint32_t k = 0U; k < 3U; ++k) {
-            memcpy(lrows[k], &img->data[(r.y + k) * stride + r.x], rw);
+            copy_row_u32(lrows[k], &img->data[(r.y + k) * stride + r.x], rw);
         }
         memset(&img->data[r.y * stride + r.x], 0, rw);
     } else {
@@ -682,7 +940,7 @@ MEM_SECTION_ITCM int imlib_sobel_edges(
         if (img->pixfmt == PIXFORMAT_GRAYSCALE) {
             sobel_row_simd_gray(r0, r1, r2, &img->data[(r.y + ry) * stride + r.x], rw, thr);
             if ((ry + 2U) < rh) {
-                memcpy(lrows[i0], &img->data[(r.y + ry + 2U) * stride + r.x], rw);
+                copy_row_u32(lrows[i0], &img->data[(r.y + ry + 2U) * stride + r.x], rw);
             }
         } else {
             uint16_t *px_base = (uint16_t *)img->data;

@@ -1,0 +1,8 @@
+# Enforce consistent LF line endings matching .editorconfig
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.bin binary
+*.elf binary
+*.hex binary

@@ -22,9 +22,15 @@
 #define MICROPY_REPL_AUTO_INDENT                (1)
 #define MICROPY_ENABLE_SOURCE_LINE              (1)
 #define MICROPY_ERROR_REPORTING                 (MICROPY_ERROR_REPORTING_DETAILED)
+#define MICROPY_KBD_EXCEPTION                   (1)
 #define MICROPY_STACK_CHECK                     (1)
-#define MICROPY_STACK_CHECK_MARGIN              (1024)
+#define MICROPY_STACK_CHECK_MARGIN              (8192)
 #define MICROPY_ALLOC_PARSE_CHUNK_INIT          (32)
+
+#ifndef __ASSEMBLER__
+extern void mpy_poll_kbd_interrupt(void);
+#endif
+#define MICROPY_VM_HOOK_LOOP                    mpy_poll_kbd_interrupt();
 
 /* Numeric types */
 #define MICROPY_FLOAT_IMPL                      (MICROPY_FLOAT_IMPL_FLOAT)
@@ -32,7 +38,15 @@
 
 /* Built-in minimal modules & essentials */
 #define MICROPY_PY_GC                           (1)
+#define MICROPY_PY_MATH                         (1)
 #define MICROPY_PY_BUILTINS_SLICE               (1)
+#define MICROPY_PY_BUILTINS_MIN_MAX             (1)
+#define MICROPY_PY_BUILTINS_STR_OP_MODULO       (1)
+#define MICROPY_PY_BUILTINS_BYTEARRAY           (1)
+#define MICROPY_PY_BUILTINS_ENUMERATE           (1)
+#define MICROPY_PY_BUILTINS_DIR                 (1)
+#define MICROPY_PY_BUILTINS_REVERSED            (1)
+#define MICROPY_PY_FSTRINGS                     (1)
 #define MICROPY_PY_BUILTINS_HELP                (0)
 #define MICROPY_PY_SYS                          (1)
 #define MICROPY_PY_SYS_MODULES                  (0)

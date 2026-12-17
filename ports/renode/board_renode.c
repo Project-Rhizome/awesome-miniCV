@@ -58,14 +58,44 @@ void board_uart_putc(char c) {
     USART1->TDR = (uint32_t)(uint8_t)c;
 }
 
+static int s_rx_peek_valid = 0;
+static uint8_t s_rx_peek_byte = 0U;
+
 int board_uart_try_getc(void) {
+    if (s_rx_peek_valid) {
+        s_rx_peek_valid = 0;
+        return (int)s_rx_peek_byte;
+    }
     if ((USART1->ISR & USART_ISR_RXNE) != 0U) {
         return (int)(USART1->RDR & 0xFFU);
     }
     return -1;
 }
 
+int board_uart_consume_if(uint8_t target) {
+    if (s_rx_peek_valid) {
+        if (s_rx_peek_byte == target) {
+            s_rx_peek_valid = 0;
+            return 1;
+        }
+        return 0;
+    }
+    if ((USART1->ISR & USART_ISR_RXNE) != 0U) {
+        uint8_t ch = (uint8_t)(USART1->RDR & 0xFFU);
+        if (ch == target) {
+            return 1;
+        }
+        s_rx_peek_byte  = ch;
+        s_rx_peek_valid = 1;
+    }
+    return 0;
+}
+
 int board_uart_getc(void) {
+    if (s_rx_peek_valid) {
+        s_rx_peek_valid = 0;
+        return (int)s_rx_peek_byte;
+    }
     while ((USART1->ISR & USART_ISR_RXNE) == 0U) {
         /* Wait for received byte */
     }
@@ -116,6 +146,68 @@ void board_set_systick_callback(board_systick_cb_t cb) {
 
 void board_enter_dfu(void) {
     /* No-op in Renode simulation */
+}
+
+void board_reset(void) {
+    /* No-op in Renode simulation */
+}
+
+board_reset_cause_t board_reset_cause(void) {
+    return BOARD_RESET_POWER;
+}
+
+const char *board_reset_cause_name(void) {
+    return "POWER";
+}
+
+int board_wdt_init(uint32_t timeout_ms) {
+    if (timeout_ms < 10U || timeout_ms > 32000U) {
+        return -1;
+    }
+    return 0;
+}
+
+void board_wdt_feed(void) {
+    /* No-op in Renode simulation */
+}
+
+static uint8_t  s_sim_uart_buf[64];
+static uint16_t s_sim_uart_head = 0U;
+static uint16_t s_sim_uart_tail = 0U;
+static uint8_t  s_sim_uart_open = 0U;
+
+int board_usb_connected(void) {
+    return 0;
+}
+
+int board_user_uart_claim(uint32_t baud) {
+    if (baud < 1200UL || baud > 4000000UL) { return -1; }
+    s_sim_uart_head = s_sim_uart_tail = 0U;
+    s_sim_uart_open = 1U;
+    return 0;
+}
+
+void board_user_uart_release(void) {
+    s_sim_uart_open = 0U;
+}
+
+int board_user_uart_write(const uint8_t *buf, size_t len) {
+    if (!s_sim_uart_open || buf == NULL) { return -1; }
+    for (size_t i = 0U; i < len; ++i) {
+        uint16_t next = (uint16_t)((s_sim_uart_head + 1U) % sizeof(s_sim_uart_buf));
+        if (next != s_sim_uart_tail) {
+            s_sim_uart_buf[s_sim_uart_head] = buf[i];
+            s_sim_uart_head = next;
+        }
+    }
+    return (int)len;
+}
+
+int board_user_uart_try_getc(void) {
+    if (!s_sim_uart_open || s_sim_uart_head == s_sim_uart_tail) { return -1; }
+    int ch = (int)s_sim_uart_buf[s_sim_uart_tail];
+    s_sim_uart_tail = (uint16_t)((s_sim_uart_tail + 1U) % sizeof(s_sim_uart_buf));
+    return ch;
 }
 
 void SysTick_Handler(void) {

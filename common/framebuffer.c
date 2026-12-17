@@ -5,6 +5,10 @@
 #include <limits.h>
 #include <string.h>
 
+static inline uintptr_t align_up_32_ptr(uintptr_t addr) {
+    return (addr + (uintptr_t)(FB_BUFFER_ALIGNMENT - 1U)) & ~(uintptr_t)(FB_BUFFER_ALIGNMENT - 1U);
+}
+
 static inline uint32_t align_up_32_u32(uint32_t val) {
     return (val + (FB_BUFFER_ALIGNMENT - 1U)) & ~(uint32_t)(FB_BUFFER_ALIGNMENT - 1U);
 }
@@ -68,8 +72,8 @@ int framebuffer_init(framebuffer_t *fb, uint32_t buf_count, uint32_t buf_size) {
     }
 
     uint32_t total_bytes = slot_size * buf_count;
-    uintptr_t pool_base  = mem_addr(_fb_base);
-    uintptr_t pool_end   = mem_addr(_fb_end);
+    uintptr_t pool_base  = align_up_32_ptr(mem_addr(_fb_base));
+    uintptr_t pool_end   = mem_addr(_fb_end) & ~(uintptr_t)(FB_BUFFER_ALIGNMENT - 1U);
     size_t pool_capacity = (pool_end > pool_base) ? (size_t)(pool_end - pool_base) : 0U;
 
     if ((size_t)total_bytes > pool_capacity) {
@@ -114,8 +118,10 @@ void framebuffer_deinit(framebuffer_t *fb) {
     if (fb == NULL) {
         return;
     }
+    uint32_t key = fb_irq_lock();
     memset(fb, 0, sizeof(*fb));
-    (void)fb_alloc_set_lower_bound(mem_addr(_fb_base));
+    fb_irq_unlock(key);
+    (void)fb_alloc_set_lower_bound(align_up_32_ptr(mem_addr(_fb_base)));
 }
 
 vbuffer_t *framebuffer_get_free(framebuffer_t *fb) {

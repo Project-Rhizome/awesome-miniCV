@@ -29,14 +29,14 @@ void *_sbrk(ptrdiff_t incr) {
     uintptr_t limit = (uintptr_t)__heap_limit__;
 
     if (incr > 0) {
-        size_t req = (size_t)incr;
-        if (req > (limit - cur)) {
+        size_t req = ((size_t)incr + 7U) & ~(size_t)7U;
+        if (req < (size_t)incr || req > (limit - cur)) {
             errno = ENOMEM;
             return (void *)-1;
         }
         s_heap_cur = (uint8_t *)(cur + req);
     } else if (incr < 0) {
-        size_t dec = (size_t)(-incr);
+        size_t dec = (size_t)(-(incr + 1)) + 1U;
         if (dec > (cur - start)) {
             errno = EINVAL;
             return (void *)-1;

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(minorcv
-    VERSION 0.2.0
+    VERSION 0.3.1
     LANGUAGES C ASM
 )
 
@@ -21,6 +21,9 @@ if(TARGET_BACKEND_UPPER STREQUAL "RENODE")
         ports/renode/board_renode.c
         ports/renode/renode_csi.c
         ports/renode/lcd_stub.c
+        ports/renode/storage_renode.c
+        ports/renode/hw_io_renode.c
+        ports/renode/usb_cdc_renode.c
     )
     message(STATUS "[minorCV] Backend: RENODE (macro TARGET_RENODE=1)")
 elseif(TARGET_BACKEND_UPPER STREQUAL "STM32H7_HW")
@@ -30,6 +33,9 @@ elseif(TARGET_BACKEND_UPPER STREQUAL "STM32H7_HW")
         ports/stm32h7/stm32_csi.c
         ports/stm32h7/hw_accel.c
         ports/stm32h7/lcd_st7735.c
+        ports/stm32h7/storage_stm32h7.c
+        ports/stm32h7/hw_io_stm32h7.c
+        ports/stm32h7/usb_cdc_stm32h7.c
     )
     message(STATUS "[minorCV] Backend: STM32H7_HW (macro TARGET_STM32H7_HW=1)")
 else()
@@ -93,6 +99,9 @@ set(MPY_BINDING_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/py_csi.c
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/py_proto.c
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/py_lcd.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/py_storage.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/py_time.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/py_machine.c
 )
 
 set(MPY_INCLUDE_DIRS
@@ -187,6 +196,7 @@ add_executable(${ELF_TARGET}
     lib/imlib/draw.c
     lib/imlib/features.c
     lib/imlib/pipeline.c
+    lib/imlib/jpeg.c
     protocol/minorcv_proto.c
     ${MPY_BINDING_SOURCES}
     ${PORT_SOURCES}
@@ -235,6 +245,7 @@ set_source_files_properties(
     lib/imlib/draw.c
     lib/imlib/features.c
     lib/imlib/pipeline.c
+    lib/imlib/jpeg.c
     PROPERTIES COMPILE_OPTIONS "-O3;-funroll-loops"
 )
 

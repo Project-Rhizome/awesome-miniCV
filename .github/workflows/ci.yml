@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   build-and-regress:
-    name: Build All Targets & Renode Step 0-8 Regression
+    name: Build All Targets & Renode Step 0-9 Regression
     runs-on: ubuntu-latest
 
     steps:
@@ -69,6 +69,10 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
           cmake --build build-hw-release --parallel
 
+      - name: Verify C99 single-header host decoder
+        run: |
+          arm-none-eabi-gcc -std=c99 -Wall -Wextra -Werror -x c -fsyntax-only examples/host_c_decoder/minorcv_rx.h
+
       - name: Run host Python tool self-tests
         run: |
           python3 tools/proto_parser.py --self-test
@@ -90,7 +94,7 @@ jobs:
           curl -fsSL https://github.com/renode/renode/releases/download/v1.17.1/renode-1.17.1.linux-portable.tar.gz \
             | tar -xz --strip-components=1 -C ~/.cache/renode-1.17.1
 
-      - name: Run Renode headless regression (Step 0-8)
+      - name: Run Renode headless regression (Step 0-9)
         run: |
           ~/.cache/renode-1.17.1/renode --disable-xwt --port -1 \
             -e "include @sim/run.resc; sleep 20; quit" > renode_ci.log 2>&1 || true
@@ -111,9 +115,10 @@ jobs:
               "[PASS] Step7 Dual-Mode CIE Lab & Zero-FB Streaming OK",
               "[PASS] Step8 C Bugfix & Stress Tests OK",
               "[PASS] Step8 Py Stale-Image & Stream Guards OK",
+              "[PASS] Step9 Stage1 MVP (Storage/Time/Math/Machine) OK",
           ]
           missing = [m for m in required if m not in log]
           if missing:
               raise SystemExit("Missing required PASS markers:\n  " + "\n  ".join(missing))
-          print(f"[ALL PASS] Verified {len(required)}/{len(required)} Renode Step 0-8 markers.")
+          print(f"[ALL PASS] Verified {len(required)}/{len(required)} Renode Step 0-9 markers.")
           PY

@@ -94,28 +94,91 @@ static inline void arm_sort2_4x_u8(uint32_t *a, uint32_t *b) {
 /* Unpack byte[0] and byte[2] into dual 16-bit unsigned lanes (1 cycle) */
 static inline uint32_t arm_uxtb16(uint32_t a) {
     uint32_t res;
-    __asm__ volatile("uxtb16 %0, %1" : "=r"(res) : "r"(a));
+    __asm__("uxtb16 %0, %1" : "=r"(res) : "r"(a));
     return res;
 }
 
 /* Unpack byte[1] and byte[3] into dual 16-bit unsigned lanes (1 cycle) */
 static inline uint32_t arm_uxtb16_ror8(uint32_t a) {
     uint32_t res;
-    __asm__ volatile("uxtb16 %0, %1, ror #8" : "=r"(res) : "r"(a));
+    __asm__("uxtb16 %0, %1, ror #8" : "=r"(res) : "r"(a));
     return res;
 }
 
 /* Dual 16-bit signed parallel addition (1 cycle) */
 static inline uint32_t arm_sadd16(uint32_t a, uint32_t b) {
     uint32_t res;
-    __asm__ volatile("sadd16 %0, %1, %2" : "=r"(res) : "r"(a), "r"(b) : "cc");
+    __asm__("sadd16 %0, %1, %2" : "=r"(res) : "r"(a), "r"(b) : "cc");
     return res;
 }
 
 /* Dual 16-bit signed parallel subtraction (1 cycle) */
 static inline uint32_t arm_ssub16(uint32_t a, uint32_t b) {
     uint32_t res;
-    __asm__ volatile("ssub16 %0, %1, %2" : "=r"(res) : "r"(a), "r"(b) : "cc");
+    __asm__("ssub16 %0, %1, %2" : "=r"(res) : "r"(a), "r"(b) : "cc");
+    return res;
+}
+
+/* Pack bottom halfword of a with top halfword of b: {a_lo, b_hi} (1 cycle) */
+static inline uint32_t arm_pkhbt(uint32_t a, uint32_t b) {
+    uint32_t res;
+    __asm__("pkhbt %0, %1, %2" : "=r"(res) : "r"(a), "r"(b));
+    return res;
+}
+
+/* Pack bottom halfword of a with bottom halfword of b: {a_lo, b_lo} (1 cycle) */
+static inline uint32_t arm_pkhbt_lsl16(uint32_t a, uint32_t b) {
+    uint32_t res;
+    __asm__("pkhbt %0, %1, %2, lsl #16" : "=r"(res) : "r"(a), "r"(b));
+    return res;
+}
+
+/* Pack top halfword of a with bottom halfword of b: {b_lo, a_hi} (1 cycle) */
+static inline uint32_t arm_pkhtb(uint32_t a, uint32_t b) {
+    uint32_t res;
+    __asm__("pkhtb %0, %1, %2" : "=r"(res) : "r"(a), "r"(b));
+    return res;
+}
+
+/* Pack top halfword of a with top halfword of b: {b_hi, a_hi} (1 cycle) */
+static inline uint32_t arm_pkhtb_asr16(uint32_t a, uint32_t b) {
+    uint32_t res;
+    __asm__("pkhtb %0, %1, %2, asr #16" : "=r"(res) : "r"(a), "r"(b));
+    return res;
+}
+
+/* Select bytes from a (where APSR.GE[i]==1) or b (where APSR.GE[i]==0) (1 cycle) */
+static inline uint32_t arm_sel(uint32_t a, uint32_t b) {
+    uint32_t res;
+    __asm__ volatile("sel %0, %1, %2" : "=r"(res) : "r"(a), "r"(b));
+    return res;
+}
+
+/* Dual 16-bit signed |v| in 2 cycles (SSUB16 0-v + SEL); exact for |v| <= 32767 */
+static inline uint32_t arm_abs2_s16(uint32_t v, uint32_t zero) {
+    uint32_t neg, res;
+    __asm__(
+        "ssub16 %0, %2, %3\n"
+        "sel    %1, %0, %3\n"
+        : "=&r"(neg), "=r"(res)
+        : "r"(zero), "r"(v)
+        : "cc"
+    );
+    return res;
+}
+
+/* Dual 16-bit signed (a >= b) ? true_val : false_val in 2 cycles (SSUB16 + SEL) */
+static inline uint32_t arm_ge2_s16_sel(
+    uint32_t a, uint32_t b, uint32_t true_val, uint32_t false_val
+) {
+    uint32_t tmp, res;
+    __asm__(
+        "ssub16 %0, %2, %3\n"
+        "sel    %1, %4, %5\n"
+        : "=&r"(tmp), "=r"(res)
+        : "r"(a), "r"(b), "r"(true_val), "r"(false_val)
+        : "cc"
+    );
     return res;
 }
 
@@ -190,6 +253,48 @@ static inline uint32_t arm_ssub16(uint32_t a, uint32_t b) {
     int16_t lo = (int16_t)((int16_t)(a & 0xFFFFU) - (int16_t)(b & 0xFFFFU));
     int16_t hi = (int16_t)((int16_t)(a >> 16) - (int16_t)(b >> 16));
     return ((uint32_t)(uint16_t)lo) | ((uint32_t)(uint16_t)hi << 16);
+}
+
+static inline uint32_t arm_pkhbt(uint32_t a, uint32_t b) {
+    return (a & 0x0000FFFFUL) | (b & 0xFFFF0000UL);
+}
+
+static inline uint32_t arm_pkhbt_lsl16(uint32_t a, uint32_t b) {
+    return (a & 0x0000FFFFUL) | ((b & 0x0000FFFFUL) << 16);
+}
+
+static inline uint32_t arm_pkhtb(uint32_t a, uint32_t b) {
+    return (a & 0xFFFF0000UL) | (b & 0x0000FFFFUL);
+}
+
+static inline uint32_t arm_pkhtb_asr16(uint32_t a, uint32_t b) {
+    return (a & 0xFFFF0000UL) | (b >> 16);
+}
+
+static inline uint32_t arm_sel(uint32_t a, uint32_t b) {
+    (void)b;
+    return a;
+}
+
+static inline uint32_t arm_abs2_s16(uint32_t v, uint32_t zero) {
+    (void)zero;
+    int32_t lo = (int16_t)(v & 0xFFFFU);
+    int32_t hi = (int16_t)(v >> 16);
+    uint16_t alo = (uint16_t)(lo < 0 ? -lo : lo);
+    uint16_t ahi = (uint16_t)(hi < 0 ? -hi : hi);
+    return (uint32_t)alo | ((uint32_t)ahi << 16);
+}
+
+static inline uint32_t arm_ge2_s16_sel(
+    uint32_t a, uint32_t b, uint32_t true_val, uint32_t false_val
+) {
+    int32_t alo = (int16_t)(a & 0xFFFFU);
+    int32_t ahi = (int16_t)(a >> 16);
+    int32_t blo = (int16_t)(b & 0xFFFFU);
+    int32_t bhi = (int16_t)(b >> 16);
+    uint32_t lo = (alo >= blo) ? (true_val & 0xFFFFU) : (false_val & 0xFFFFU);
+    uint32_t hi = (ahi >= bhi) ? (true_val & 0xFFFF0000UL) : (false_val & 0xFFFF0000UL);
+    return lo | hi;
 }
 
 static inline void arm_pld(const void *addr) {

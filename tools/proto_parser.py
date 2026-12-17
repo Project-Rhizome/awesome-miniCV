@@ -83,10 +83,29 @@ def crc16_ccitt(data: bytes) -> int:
     return crc
 
 
-def parse_stream(buf: bytes) -> List[Tuple[int, bytes]]:
-    """Scan an arbitrary byte stream for valid 0xAA55 CRC-verified frames."""
+def _is_valid_cmd_len(cmd: int, plen: int) -> bool:
+    if cmd == CMD_BLOB_REPORT:
+        return (BLOB_HDR_SIZE <= plen <= BLOB_HDR_SIZE + 16 * BLOB_ENTRY_SIZE
+                and (plen - BLOB_HDR_SIZE) % BLOB_ENTRY_SIZE == 0)
+    if cmd == CMD_LINE_REPORT:
+        return plen == LINE_PAYLOAD_SIZE
+    if cmd == CMD_HEARTBEAT:
+        return plen <= 313
+    return False
+
+
+def parse_stream_consume(buf: bytes, *, final: bool = False) -> Tuple[List[Tuple[int, bytes]], int]:
+    """Scan a byte stream for valid 0xAA55 CRC-verified frames and return (frames, consumed_end).
+
+    Callers streaming from UART should slice `del rx_buf[:consumed]` instead of
+    clearing the whole buffer so a trailing partial packet is preserved intact.
+    When `final=True` (batch/offline parsing), incomplete candidates do not halt
+    scanning so valid frames behind fake 0xAA 0x55 sync bytes are always decoded.
+    """
     frames: List[Tuple[int, bytes]] = []
     i = 0
+    consumed = 0
+    first_incomplete: Optional[int] = None
     n = len(buf)
     while i + HEADER_SIZE + CRC_SIZE <= n:
         if buf[i : i + 2] != SOF:
@@ -94,8 +113,13 @@ def parse_stream(buf: bytes) -> List[Tuple[int, bytes]]:
             continue
         cmd = buf[i + 2]
         plen = struct.unpack_from("<H", buf, i + 3)[0]
+        if not _is_valid_cmd_len(cmd, plen):
+            i += 1
+            continue
         total = HEADER_SIZE + plen + CRC_SIZE
-        if plen > 240 or i + total > n:
+        if i + total > n:
+            if not final and first_incomplete is None:
+                first_incomplete = i
             i += 1
             continue
         frame = buf[i : i + total]
@@ -105,8 +129,28 @@ def parse_stream(buf: bytes) -> List[Tuple[int, bytes]]:
             payload = frame[HEADER_SIZE : HEADER_SIZE + plen]
             frames.append((cmd, payload))
             i += total
+            consumed = i
+            first_incomplete = None
         else:
             i += 1
+
+    if not final:
+        if first_incomplete is not None:
+            consumed = max(consumed, first_incomplete)
+        else:
+            # Discard non-frame prefix while keeping any potential partial header tail (< 7 B)
+            tail_keep = min(n - consumed, HEADER_SIZE + CRC_SIZE - 1)
+            sof_tail = buf.find(b"\xAA", n - tail_keep) if tail_keep > 0 else -1
+            if sof_tail >= consumed:
+                consumed = sof_tail
+            else:
+                consumed = n
+    return frames, consumed
+
+
+def parse_stream(buf: bytes) -> List[Tuple[int, bytes]]:
+    """Scan an arbitrary byte stream for valid 0xAA55 CRC-verified frames."""
+    frames, _ = parse_stream_consume(buf, final=True)
     return frames
 
 
@@ -191,6 +235,34 @@ def run_self_test() -> int:
     corrupted[5] ^= 0x01
     assert len(parse_stream(bytes(corrupted))) == 0
 
+    # Confirm max 16-blob payload (297 B > old 240 B cap) and split-frame consumption
+    p16 = bytearray(struct.pack(BLOB_HDR_FMT, 99, 320, 240, 16))
+    for bi in range(16):
+        p16.extend(struct.pack(BLOB_ENTRY_FMT, bi * 10, 0, 8, 8, bi * 10 + 4, 4, 64, 1))
+    h16 = SOF + struct.pack("<BH", CMD_BLOB_REPORT, len(p16))
+    pkt16 = h16 + bytes(p16) + struct.pack("<H", crc16_ccitt(h16 + bytes(p16)))
+    pkt1 = bytes.fromhex(sample_hex)
+    split_buf = bytearray(pkt1 + pkt16[:20])
+    f_a, used_a = parse_stream_consume(bytes(split_buf))
+    assert len(f_a) == 1 and used_a == len(pkt1)
+    del split_buf[:used_a]
+    split_buf.extend(pkt16[20:])
+    f_b, used_b = parse_stream_consume(bytes(split_buf))
+    assert len(f_b) == 1 and used_b == len(pkt16)
+    rep16 = decode_blob_report(f_b[0][1])
+    assert rep16 is not None and rep16.frame_seq == 99 and len(rep16.blobs) == 16
+
+    # Confirm fake 0xAA 0x55 sync (unknown cmd OR valid cmd with oversized/incomplete len) NEVER drops valid frames behind it
+    fake_unknown = b"\xAA\x55\xFF\x30\x01" + pkt1
+    assert len(parse_stream(fake_unknown)) == 1
+    fake_valid_cmd = b"\xAA\x55\x10\x29\x01" + pkt1  # claims 297 B (16 blobs), only 52 B follow
+    assert len(parse_stream(fake_valid_cmd)) == 1
+    f_stream, used_stream = parse_stream_consume(fake_valid_cmd)
+    assert len(f_stream) == 1 and used_stream == len(fake_valid_cmd)
+    # Confirm pure garbage advances consumed (no O(N^2) buffer accumulation)
+    f_garb, used_garb = parse_stream_consume(b"REPL log line without frames\r\n" * 10)
+    assert len(f_garb) == 0 and used_garb == len(b"REPL log line without frames\r\n" * 10)
+
     print_frames(frames)
     print("[PASS] Host proto_parser.py self-test OK")
     return 0
@@ -209,15 +281,24 @@ def main() -> int:
         return run_self_test()
 
     if args.hex:
-        frames = parse_stream(bytes.fromhex(args.hex))
+        try:
+            raw = bytes.fromhex(args.hex)
+        except ValueError as exc:
+            print(f"Invalid --hex string: {exc}", file=sys.stderr)
+            return 2
+        frames = parse_stream(raw)
         if print_frames(frames) == 0:
             print("No valid frames found.")
             return 1
         return 0
 
     if args.file:
-        with open(args.file, "rb") as f:
-            frames = parse_stream(f.read())
+        try:
+            with open(args.file, "rb") as f:
+                frames = parse_stream(f.read())
+        except OSError as exc:
+            print(f"Failed to read {args.file}: {exc}", file=sys.stderr)
+            return 2
         if print_frames(frames) == 0:
             print("No valid frames found.")
             return 1
@@ -232,20 +313,25 @@ def main() -> int:
 
         print(f"Listening on {args.port} @ {args.baud} bps (Ctrl+C to stop)...")
         rx_buf = bytearray()
-        with serial.Serial(args.port, args.baud, timeout=0.1) as ser:
-            try:
+        try:
+            with serial.Serial(args.port, args.baud, timeout=0.05) as ser:
                 while True:
-                    chunk = ser.read(256)
+                    avail = getattr(ser, "in_waiting", 0)
+                    chunk = ser.read(avail if avail > 0 else 1)
                     if chunk:
                         rx_buf.extend(chunk)
-                        frames = parse_stream(bytes(rx_buf))
+                        frames, consumed = parse_stream_consume(bytes(rx_buf))
                         if frames:
                             print_frames(frames)
-                            rx_buf.clear()
+                        if consumed > 0:
+                            del rx_buf[:consumed]
                         elif len(rx_buf) > 4096:
-                            del rx_buf[:-256]
-            except KeyboardInterrupt:
-                return 0
+                            del rx_buf[:-384]
+        except KeyboardInterrupt:
+            return 0
+        except Exception as exc:
+            print(f"Serial error on {args.port}: {exc}", file=sys.stderr)
+            return 2
 
     parser.print_help()
     return 1

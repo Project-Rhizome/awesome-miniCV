@@ -135,6 +135,33 @@ def run_studio_self_test() -> int:
     assert "proto.send_blobs(" in script
     assert "proto.send_line(" in script
 
+    # 3. Verify Renode log hex extractor handles Renode timestamp/usart1 prefixes
+    renode_sample = (
+        "[13:37:54.9452] [INFO] usart1: [host: 3.22s (+0.24ms)|virt: 2.74s (+0.2ms)]     "
+        "AA 55 10 2D 00 01 00 00 00 40 01 F0 00 02 28 00 \n"
+        "[13:37:54.9455] [INFO] usart1: [host: 3.22s (+0.24ms)|virt: 2.74s (+0.2ms)]     "
+        "30 00 40 00 30 00 47 00 47 00 00 0C 00 00 01 00 \n"
+        "[13:37:54.9458] [INFO] usart1: [host: 3.22s (+0.24ms)|virt: 2.74s (+0.2ms)]     "
+        "C8 00 80 00 50 00 40 00 EF 00 9F 00 00 14 00 00 \n"
+        "[13:37:54.9461] [INFO] usart1: [host: 3.22s (+0.24ms)|virt: 2.74s (+0.2ms)]     "
+        "02 00 13 2C \n"
+    )
+    hex_lines = re.findall(r"(?:^|\]\s+)\s*([0-9A-F]{2}(?:\s+[0-9A-F]{2})*)\s*$", renode_sample, flags=re.MULTILINE)
+    rframes = pp.parse_stream(bytes.fromhex(" ".join(hex_lines)))
+    assert len(rframes) == 1 and rframes[0][0] == pp.CMD_BLOB_REPORT
+
+    # 3b. Verify 33-byte LINE_REPORT dumped 16 bytes/line (1-byte final tail line!) is NOT dropped
+    lpkt = pack_demo_line_frame(9, 320, 240, demo_line)
+    assert len(lpkt) == 33
+    hex_str = lpkt.hex(" ").upper().split()
+    line_dump = "\n".join(
+        f"[00:00:01.000{i}] [INFO] usart1: [host: 1s|virt: 1s]     " + " ".join(hex_str[i : i + 16])
+        for i in range(0, len(hex_str), 16)
+    )
+    l_hex_lines = re.findall(r"(?:^|\]\s+)\s*([0-9A-F]{2}(?:\s+[0-9A-F]{2})*)\s*$", line_dump, flags=re.MULTILINE)
+    lframes = pp.parse_stream(bytes.fromhex(" ".join(l_hex_lines)))
+    assert len(lframes) == 1 and lframes[0][0] == pp.CMD_LINE_REPORT
+
     print("[PASS] Host minorcv_studio.py self-test OK")
     return 0
 
@@ -287,10 +314,18 @@ def launch_gui() -> int:
 
         def _list_ports(self) -> List[str]:
             if HAS_PYSERIAL:
-                ports = [p.device for p in serial.tools.list_ports.comports()]
+                ports = list(serial.tools.list_ports.comports())
                 if ports:
-                    return ports
-            return ["COM3"]
+                    def _prio(p):
+                        hw = (p.hwid or "").upper()
+                        if "1209" in hw and "5301" in hw:
+                            return (0, p.device)
+                        if "1A86" in hw and "55D3" in hw:
+                            return (1, p.device)
+                        return (2, p.device)
+                    ports.sort(key=_prio)
+                    return [p.device for p in ports]
+            return ["COM7"]
 
         def _log(self, msg: str):
             self.log_text.insert(tk.END, msg + "\n")
@@ -321,9 +356,35 @@ def launch_gui() -> int:
             if self.serial_obj is None:
                 messagebox.showinfo("Not Connected", "Connect to a live STM32H743 UART port first.")
                 return
-            code = self.script_box.get("1.0", tk.END).replace("\n", "\r\n")
-            self.serial_obj.write(b"\x03\x05" + code.encode("utf-8") + b"\x04")
-            self._log("[Studio] Pushed MicroPython script via Paste-Mode REPL.")
+            if getattr(self, "_push_busy", False):
+                return
+            self._push_busy = True
+            code = self.script_box.get("1.0", tk.END)
+            ser = self.serial_obj
+
+            def _worker():
+                try:
+                    ser.write(b"\x03\x03\r")
+                    ser.flush()
+                    time.sleep(0.25)
+                    ser.write(b"\x05")
+                    ser.flush()
+                    time.sleep(0.12)
+                    for line in code.splitlines():
+                        raw_line = (line + "\r").encode("utf-8")
+                        for off in range(0, len(raw_line), 96):
+                            ser.write(raw_line[off : off + 96])
+                            ser.flush()
+                            time.sleep(0.010)
+                    ser.write(b"\x04")
+                    ser.flush()
+                    self.rx_queue.put(("log", "[Studio] Pushed MicroPython script via Paste-Mode REPL."))
+                except Exception as exc:
+                    self.rx_queue.put(("log", f"[Studio Push Error] {exc}"))
+                finally:
+                    self._push_busy = False
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         def _toggle_serial(self):
             if self.serial_obj is not None:
@@ -332,6 +393,10 @@ def launch_gui() -> int:
                     self.serial_obj.close()
                 except Exception:
                     pass
+                prev_thread = getattr(self, "_serial_thread", None)
+                if prev_thread is not None and prev_thread.is_alive():
+                    prev_thread.join(timeout=0.5)
+                self._serial_thread = None
                 self.serial_obj = None
                 self.conn_btn.configure(text="Connect UART")
                 self._log("[UART] Disconnected.")
@@ -342,9 +407,21 @@ def launch_gui() -> int:
                 return
 
             port = self.port_var.get().strip()
-            baud = int(self.baud_var.get())
+            try:
+                baud = int(self.baud_var.get())
+                if baud <= 0:
+                    raise ValueError("baud must be positive")
+            except ValueError:
+                messagebox.showerror("UART Error", f"Invalid baud rate: {self.baud_var.get()!r}")
+                return
             try:
                 self.serial_obj = serial.Serial(port, baud, timeout=0.05)
+                try:
+                    self.serial_obj.set_buffer_size(rx_size=262144, tx_size=16384)
+                except Exception:
+                    pass
+                self.serial_obj.dtr = True
+                time.sleep(0.12)
             except Exception as exc:
                 messagebox.showerror("UART Error", str(exc))
                 return
@@ -352,27 +429,36 @@ def launch_gui() -> int:
             self.serial_stop.clear()
             self.conn_btn.configure(text="Disconnect")
             self._log(f"[UART] Connected to {port} @ {baud} bps")
-            threading.Thread(target=self._serial_worker, daemon=True).start()
+            self._serial_thread = threading.Thread(target=self._serial_worker, daemon=True)
+            self._serial_thread.start()
 
         def _serial_worker(self):
             rx_buf = bytearray()
-            while not self.serial_stop.is_set() and self.serial_obj is not None:
+            ser = self.serial_obj
+            while not self.serial_stop.is_set() and ser is not None:
                 try:
-                    chunk = self.serial_obj.read(256)
-                except Exception:
+                    avail = getattr(ser, "in_waiting", 0)
+                    chunk = ser.read(avail if avail > 0 else 1)
+                except Exception as exc:
+                    if not self.serial_stop.is_set():
+                        self.rx_queue.put(("uart_drop", str(exc)))
                     break
                 if not chunk:
                     continue
                 rx_buf.extend(chunk)
-                frames = pp.parse_stream(bytes(rx_buf))
+                frames, consumed = pp.parse_stream_consume(bytes(rx_buf))
                 if frames:
                     for cmd, payload in frames:
                         self.rx_queue.put(("frame", cmd, payload))
-                    rx_buf.clear()
+                if consumed > 0:
+                    del rx_buf[:consumed]
                 elif len(rx_buf) > 4096:
-                    del rx_buf[:-256]
+                    del rx_buf[:-384]
 
         def _run_renode(self):
+            if getattr(self, "_renode_busy", False):
+                return
+            self._renode_busy = True
             repo_root = Path(__file__).resolve().parent.parent
             default_renode = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/Renode-1.17.1/renode_1.17.1-portable/renode.exe"
             renode_cmd = str(default_renode) if default_renode.exists() else "renode"
@@ -381,35 +467,49 @@ def launch_gui() -> int:
             def worker():
                 try:
                     proc = subprocess.run(
-                        [renode_cmd, "--disable-xwt", "--port", "-1", "-e", "include @sim/run.resc; sleep 12; quit"],
+                        [renode_cmd, "--disable-xwt", "--port", "-1", "-e", "include @sim/run.resc; sleep 18; quit"],
                         cwd=str(repo_root),
                         capture_output=True,
                         text=True,
-                        timeout=45,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=60,
                     )
                     out = proc.stdout + "\n" + proc.stderr
-                    # Extract printed 52-byte hex frame from firmware log
-                    hex_lines = re.findall(r"^\s*([0-9A-F]{2}(?:\s+[0-9A-F]{2})+)\s*$", out, flags=re.MULTILINE)
+                    if proc.returncode != 0:
+                        self.rx_queue.put(("log", f"[Renode Error] exited with code {proc.returncode}"))
+                    # Extract printed hex frames from firmware log (including 1-byte tail lines e.g. 33B LINE_REPORT!)
+                    hex_lines = re.findall(r"(?:^|\]\s+)\s*([0-9A-F]{2}(?:\s+[0-9A-F]{2})*)\s*$", out, flags=re.MULTILINE)
                     joined_hex = " ".join(hex_lines)
                     if joined_hex:
                         frames = pp.parse_stream(bytes.fromhex(joined_hex))
                         for cmd, payload in frames:
                             self.rx_queue.put(("frame", cmd, payload))
                     for line in out.splitlines():
-                        if any(k in line for k in ("[PASS]", "FUSED 1-pass", "UNFUSED 3-pass", "Regression:")):
+                        if any(k in line for k in ("[PASS]", "[FAIL]", "FUSED 1-pass", "UNFUSED 3-pass", "Regression:")):
                             self.rx_queue.put(("log", line.split("] ", 2)[-1]))
                 except Exception as exc:
                     self.rx_queue.put(("log", f"[Renode Error] {exc}"))
+                finally:
+                    self._renode_busy = False
 
             threading.Thread(target=worker, daemon=True).start()
 
         def _toggle_demo(self):
             self.demo_running = not self.demo_running
             self.demo_btn.configure(text="Stop Demo Stream" if self.demo_running else "Start Demo Stream")
+            after_id = getattr(self, "_demo_after_id", None)
+            if after_id is not None:
+                try:
+                    self.root.after_cancel(after_id)
+                except Exception:
+                    pass
+                self._demo_after_id = None
             if self.demo_running:
                 self._tick_demo()
 
         def _tick_demo(self):
+            self._demo_after_id = None
             if not self.demo_running:
                 return
             self.demo_seq += 1
@@ -427,35 +527,52 @@ def launch_gui() -> int:
                         pack_demo_line_frame(self.demo_seq, 320, 240, line)):
                 for cmd, payload in pp.parse_stream(pkt):
                     self.rx_queue.put(("frame", cmd, payload))
-            self.root.after(50, self._tick_demo)
+            self._demo_after_id = self.root.after(50, self._tick_demo)
 
         def _poll_queue(self):
             dirty = False
-            while not self.rx_queue.empty():
+            processed = 0
+            while processed < 64 and not self.rx_queue.empty():
+                processed += 1
                 item = self.rx_queue.get_nowait()
                 if item[0] == "log":
                     self._log(item[1])
+                elif item[0] == "uart_drop":
+                    if self.serial_obj is not None:
+                        try:
+                            self.serial_obj.close()
+                        except Exception:
+                            pass
+                        self.serial_obj = None
+                    self.conn_btn.configure(text="Connect UART")
+                    self._log(f"[UART] Connection lost: {item[1]}")
                 elif item[0] == "frame":
                     _, cmd, payload = item
-                    self.pkt_ok += 1
                     now = time.time()
-                    self.frame_times.append(now)
-                    self.frame_times = [ts for ts in self.frame_times if now - ts <= 1.0]
                     if cmd == pp.CMD_BLOB_REPORT:
                         rep = pp.decode_blob_report(payload)
                         if rep is not None:
+                            self.pkt_ok += 1
+                            self.frame_times.append(now)
+                            self.frame_times = [ts for ts in self.frame_times if now - ts <= 1.0]
                             self.img_w = rep.img_w
                             self.img_h = rep.img_h
                             self.last_seq = rep.frame_seq
                             self.last_blobs = rep.blobs
                             for b in rep.blobs:
                                 self.csv_rows.append([rep.frame_seq, b.x, b.y, b.w, b.h, b.cx, b.cy, b.pixels, b.code])
+                            if len(self.csv_rows) > 20000:
+                                del self.csv_rows[: len(self.csv_rows) - 20000]
                             dirty = True
                     elif cmd == pp.CMD_LINE_REPORT:
                         lrep = pp.decode_line_report(payload)
                         if lrep is not None:
+                            self.pkt_ok += 1
+                            self.frame_times.append(now)
+                            self.frame_times = [ts for ts in self.frame_times if now - ts <= 1.0]
                             self.img_w = lrep.img_w
                             self.img_h = lrep.img_h
+                            self.last_seq = lrep.frame_seq
                             self.last_line = lrep
                             dirty = True
             if dirty:
@@ -521,11 +638,14 @@ def launch_gui() -> int:
             path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")])
             if not path:
                 return
-            with open(path, "w", newline="", encoding="utf-8") as f:
-                w = csv.writer(f)
-                w.writerow(["seq", "x", "y", "w", "h", "cx", "cy", "pixels", "code"])
-                w.writerows(self.csv_rows)
-            self._log(f"[Studio] Exported {len(self.csv_rows)} rows to {path}")
+            try:
+                with open(path, "w", newline="", encoding="utf-8") as f:
+                    w = csv.writer(f)
+                    w.writerow(["seq", "x", "y", "w", "h", "cx", "cy", "pixels", "code"])
+                    w.writerows(self.csv_rows)
+                self._log(f"[Studio] Exported {len(self.csv_rows)} rows to {path}")
+            except OSError as exc:
+                messagebox.showerror("Export Error", f"Failed to write CSV:\n{exc}")
 
         def _on_close(self):
             self.demo_running = False
